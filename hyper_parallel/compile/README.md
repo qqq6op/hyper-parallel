@@ -547,6 +547,40 @@ for batch in dataloader:
     optimizer.zero_grad()
 ```
 
+### Trainer with AdamW in the joint graph
+
+Set `compile.optimizer_in_graph` to run forward, backward, token normalization,
+global gradient clipping and the AdamW update in one FX graph. The default is
+`false`. The Trainer advances the learning-rate scheduler once after each update.
+
+For the eight-rank DeepSeek V4.1 demo, keep TP2, EP2, FSDP4 and the existing
+packing and dynamic-shape settings. Merge the following training and compile
+fields into the recipe and replace the entire Muon optimizer section.
+
+```yaml
+training:
+  global_batch_size: 4
+  micro_batch_size: 1
+  max_grad_norm: 1.0
+compile:
+  enabled: true
+  use_joint_graph: true
+  optimizer_in_graph: true
+optimizer:
+  _target_: hyper_parallel.components.optim.builders.AdamW
+  fp32_main_params: false
+  adamw_config:
+    adamw_lr: 0.0001
+    adamw_weight_decay: 0.0
+```
+
+Use one microbatch per step and immediate FSDP gradient reduction. TP ranks
+share a sample, so this example counts four samples per step. PP, deferred
+replica reduction, optimizer swapping, integration monitoring, Inductor and
+ACLGraph are unsupported in this mode. Set `max_grad_norm` to zero to skip
+clipping. Direct compiler users call `train_step(local_token_count=..., **inputs)`
+with token normalization enabled and omit the outer optimizer step.
+
 ## Dynamic input shapes
 
 By default, inputs have static shapes. With `dynamic=True`, the joint tracer

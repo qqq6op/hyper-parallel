@@ -123,6 +123,8 @@ from hyper_parallel.core.fully_shard.utils import validate_reduce_comm_interval 
 class CompileConfig:
     """Decoder-layer and joint-graph compile options exposed by the Trainer.
 
+    ``optimizer_in_graph`` adds normalization, clipping and the optimizer update
+    to a single-microbatch joint graph. The Trainer still owns the LR schedule.
     In joint-graph mode, ``dynamic`` enables symbolic tracing. Only dimensions
     marked with ``torch._dynamo.mark_dynamic`` can vary between batches.
     ``fsdp_allgather_prefetch`` and ``fsdp_overlap_grad_reduce`` independently
@@ -157,6 +159,7 @@ class CompileConfig:
     aclgraph_mode: str = "off"
     aclgraph_max_capture_regions: int = 0
     aclgraph_min_capture_nodes: int = 0
+    optimizer_in_graph: bool = False
 
     def selects_graph_compiler(self) -> bool:
         """Return whether this config selects the graph-compiler trainer path."""
@@ -165,6 +168,8 @@ class CompileConfig:
     def __post_init__(self) -> None:
         """Validate values that the YAML resolver cannot express precisely."""
         self._validate_booleans()
+        if self.optimizer_in_graph and not self.selects_graph_compiler():
+            raise ValueError("compile.optimizer_in_graph requires compile.enabled and compile.use_joint_graph")
         if self.dvm and not self.selects_graph_compiler():
             raise ValueError(
                 "compile.dvm requires the joint-graph compiler; set "
@@ -179,7 +184,8 @@ class CompileConfig:
     def _validate_booleans(self) -> None:
         """Validate that every flag field is a real bool."""
         boolean_fields = (
-            "enabled", "use_joint_graph", "fullgraph", "dynamic", "fsdp_allgather_prefetch",
+            "enabled", "use_joint_graph", "optimizer_in_graph", "fullgraph", "dynamic",
+            "fsdp_allgather_prefetch",
             "fsdp_overlap_grad_reduce",
             "dvm",
         )

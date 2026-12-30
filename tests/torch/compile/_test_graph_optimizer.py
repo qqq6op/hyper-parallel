@@ -14,8 +14,10 @@
 # ============================================================================
 """Eight-NPU checks for padded/empty shards and bound optimizer checkpoints."""
 
+import copy
 import json
 import os
+from types import SimpleNamespace
 from typing import Any, Optional, Union
 
 import torch
@@ -23,6 +25,7 @@ import torch.distributed as dist
 import torch_npu
 from torch import nn
 
+from hyper_parallel.compile import GraphCompiler, PassConfig
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, init_device_mesh
@@ -30,6 +33,9 @@ from hyper_parallel.core.dtensor.dtensor import DTensor, SkipDTensorDispatch
 from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, StridedShard
 from hyper_parallel.core.optimizer import get_hyper_optimizer
+from hyper_parallel.core.optimizer.adamw import AdamW
+from hyper_parallel.core.utils.clip_grad import clip_grad_norm_
+from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
 from hyper_parallel.core.optimizer.muon import compute_muon_slice_scale, zeropower_via_newtonschulz5
 
 
@@ -174,3 +180,115 @@ def test_graph_optimizer_shard_layouts() -> None:
             _run_case(mesh, dtype, shape, tp_dim, headwise)
     dist.barrier()
     dist.destroy_process_group()
+
+
+def _joint_loss(model, value, target):
+    loss = (model(value) - target).square().mean()
+    return loss, {"mse": loss.detach()}
+
+
+def _grouped_adamw(model):
+    return AdamW([
+        {"params": [model[2].weight, model[0].weight], "weight_decay": 0.1},
+        {"params": [model[0].bias, model[2].bias, model.unused], "weight_decay": 0.0},
+    ])
+
+
+def test_joint_fsdp_adamw() -> None:
+    """Compare one FX step against graph FSDP followed by eager AdamW on the same shards."""
+    rank = int(os.environ["LOCAL_RANK"])
+    torch_npu.npu.set_device(rank)
+    dist.init_process_group("hccl")
+    try:
+        for mode in ("fp32", "bf16_compute", "fp32_main", "fp16_main", "bf16_storage"):
+            _check_joint_adamw(rank, mode)
+    finally:
+        dist.destroy_process_group()
+
+
+def _check_joint_adamw(rank: int, mode: str) -> None:
+    """Check storage, gradient and optimizer state precision against graph + eager updates."""
+    device = torch.device(f"npu:{rank}")
+    torch.manual_seed(2026)
+    width = 31 if mode == "fp16_main" else 32
+    model = nn.Sequential(nn.Linear(16, width), nn.ReLU(), nn.Linear(width, 8)).to(device)
+    model.register_parameter("unused", nn.Parameter(torch.ones(8, device=device)))
+    main = mode in ("fp32_main", "fp16_main")
+    config = None
+    if mode != "fp32":
+        precision = FSDP2MixedPrecisionConfig(
+            param_dtype="float16" if mode == "fp16_main" else "bfloat16",
+            reduce_dtype="float32", cast_forward_inputs=True,
+        )
+        config = SimpleNamespace(
+            fsdp_config=FSDP2Config(wrapper_class=["Linear"], mix_precision=precision),
+            optimizer=SimpleNamespace(fp32_main_params=main),
+        )
+    if mode == "fp16_main":
+        model.half()
+    elif main or mode == "bf16_storage":
+        model.bfloat16()
+    reference = copy.deepcopy(model)
+    optimizer = _grouped_adamw(model)
+    eager = _grouped_adamw(reference)
+    eager_step = eager
+    if main:
+        chain = ChainedOptimizer(reference, {"adamw": eager})
+        chain.defer_parameter_binding()
+        eager_step = Float16OptimizerWithFloat16Params(chain, reference)
+    joint_optimizer = optimizer
+    if mode == "fp16_main":
+        joint_chain = ChainedOptimizer(model, {"adamw": optimizer})
+        joint_chain.defer_parameter_binding()
+        joint_optimizer = Float16OptimizerWithFloat16Params(joint_chain, model)
+    compiler = GraphCompiler(
+        model, _joint_loss, PassConfig(), device=device, optimizer=joint_optimizer, trainer_config=config,
+        gradient_divisor=4.0, max_grad_norm=0.1,
+    )
+    update_dtype = torch.bfloat16 if mode == "bf16_storage" else torch.float32
+    baseline = GraphCompiler(reference, _joint_loss, PassConfig(), device=device, trainer_config=config)
+    for step in range(3):
+        generator = torch.Generator().manual_seed(100 + rank + 10 * step)
+        value = torch.randn(8, 16, generator=generator).to(device)
+        target = torch.randn(8, 8, generator=generator).to(device)
+        optimizer.param_groups[0]["lr"] = eager.param_groups[0]["lr"] = 0.001 / (step + 1)
+        divisor = (4.0, 1.0, 100.0)[step]
+        expected, _ = baseline.forward_backward(value=value, target=target)
+        if main:
+            eager_step.bind_parameter_layouts(baseline.optimizer_parameter_layouts)
+        for param in reference.parameters():
+            grad = getattr(param, "main_grad", None) if main else param.grad
+            if grad is not None:
+                assert grad.dtype == update_dtype
+                grad.div_(divisor)
+        norm = clip_grad_norm_(reference, 0.1, parameter_layouts=baseline.parameter_layouts)
+        eager_step.step()
+        eager_step.zero_grad()
+        override = (None, torch.tensor(divisor, device=device), divisor)[step]
+        loss, metrics = compiler.train_step(value=value, target=target, gradient_divisor=override)
+        torch.testing.assert_close(compiler.last_grad_norm, norm, rtol=0, atol=0)
+        assert compiler.last_gradient_divisor.item() == divisor
+        torch.testing.assert_close(loss, expected, rtol=0, atol=0)
+        torch.testing.assert_close(metrics["mse"], expected, rtol=0, atol=0)
+        assert all(group["step"] == step + 1 for group in optimizer.param_groups)
+        assert model[0].weight.shape == (16, 16)
+        for param, ref in zip(model.parameters(), reference.parameters(), strict=True):
+            assert param.grad is None
+            torch.testing.assert_close(param, ref, rtol=0, atol=0)
+            assert getattr(param, "main_grad", None) is None
+        for group, expected_group in zip(optimizer.param_groups, eager.param_groups, strict=True):
+            for param, ref in zip(group["params"], expected_group["params"], strict=True):
+                assert param.dtype == update_dtype
+                torch.testing.assert_close(param, ref, rtol=0, atol=0)
+                if ref not in eager.state:
+                    assert param not in optimizer.state
+                    continue
+                for key in ("exp_avg", "exp_avg_sq"):
+                    torch.testing.assert_close(optimizer.state[param][key], eager.state[ref][key], rtol=0, atol=0)
+    nodes = compiler.joint_graph.graph_module.graph.nodes
+    assert sum(node.target == torch.ops.aten._fused_adamw_.default for node in nodes) == 2
+    assert any("reduce_scatter" in str(node.target) for node in nodes)
+    if main:
+        assert any(node.target == torch.ops.aten.copy_.default for node in nodes)
+    if rank == 0:
+        print("JOINT_ADAMW_PASS", mode, flush=True)

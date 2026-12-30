@@ -30,3 +30,11 @@ def test_graph_optimizer_shard_layouts() -> None:
     """Validate padded, empty, column, strided and head-wise matrix updates."""
     worker = str(Path(__file__).with_name("_test_graph_optimizer.py"))
     torchrun_case(file_name=worker, case_name="test_graph_optimizer_shard_layouts", num_proc=8)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="allcards", essential_mark="essential")
+def test_joint_fsdp_adamw() -> None:
+    """Run the two-rank joint FSDP and AdamW parity check."""
+    worker = str(Path(__file__).with_name("_test_graph_optimizer.py"))
+    torchrun_case(file_name=worker, case_name="test_joint_fsdp_adamw", num_proc=2)

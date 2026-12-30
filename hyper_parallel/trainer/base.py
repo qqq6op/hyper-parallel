@@ -789,6 +789,7 @@ class BaseTrainer(Stateful, ABC):
         return train_iters, train_steps
 
     _optimizer_needs_layouts = False
+    _optimizer_in_graph = False
 
     def _build_optimizer(self) -> None:
         """Build the configured optimizer with the runtime model context."""
@@ -888,6 +889,16 @@ class BaseTrainer(Stateful, ABC):
         # Keep eager trainers independent of the graph compiler and its pass import tree.
         from hyper_parallel.compile.compiler import GraphCompiler  # pylint: disable=C0415
 
+        self._optimizer_in_graph = getattr(self.config.compile, "optimizer_in_graph", False)
+        update_options = {}
+        if self._optimizer_in_graph:
+            if self.num_micro_batches != 1 or self.config.accelerator.pp_size != 1:
+                raise ValueError("compile.optimizer_in_graph requires one microbatch and no pipeline parallelism")
+            if self.config.optimizer.swap.enabled or self.model_integration.runtime_enabled:
+                raise ValueError("compile.optimizer_in_graph does not support optimizer swap or integration monitoring")
+            update_options = dict(
+                optimizer=self.optimizer, normalize_by_tokens=True, max_grad_norm=self.config.training.max_grad_norm,
+            )
         self.graph_compiler = GraphCompiler(
             model=self.model,
             train_fn=self._graph_train_fn,
@@ -895,6 +906,7 @@ class BaseTrainer(Stateful, ABC):
             device=self.device,
             mesh_context=self.mesh,
             source_shard_info=getattr(self.model, "_source_shard_info", None),
+            **update_options,
         )
         batch_runtime = getattr(self, "get_batch", None)
         runtime_adapter = getattr(batch_runtime, "runtime_input_adapter", None)
@@ -1268,11 +1280,20 @@ class BaseTrainer(Stateful, ABC):
                 # The traced ``loss_dict`` values flow back as extra graph
                 # outputs (emitted after the gradients), so the logging
                 # metrics keep per-key parity with the eager path.
-                loss, loss_dict = self.graph_compiler.forward_backward(
+                graph_inputs = dict(
                     model_inputs=micro_batch,
                     labels=labels,
                     current_token_counts=self.current_token_counts,
                 )
+                if self._optimizer_in_graph:
+                    # The trace establishes loss_names before the first token count is selected.
+                    if not self.graph_compiler.is_compiled:
+                        self.graph_compiler.compile(**graph_inputs)
+                    loss, loss_dict = self.graph_compiler.train_step(
+                        local_token_count=self._local_loss_tokens(), **graph_inputs,
+                    )
+                else:
+                    loss, loss_dict = self.graph_compiler.forward_backward(**graph_inputs)
             else:
                 model_fwd_context = (
                     self.model_fwd_context()
@@ -1459,10 +1480,14 @@ class BaseTrainer(Stateful, ABC):
         """Reset scalar counters before reading the next optimizer step."""
         self.step_token_counts = {}
 
+    def _local_loss_tokens(self) -> torch.Tensor:
+        """Return the local token count for the leading loss family."""
+        family = self.loss_names[0].split("_loss", maxsplit=1)[0]
+        return self.step_token_counts[f"{family}_tokens"]
+
     def _loss_denominator(self) -> float:
         """Return the optimizer-step valid-token count across DP/CP."""
-        family = self.loss_names[0].split("_loss", maxsplit=1)[0]
-        count = self.step_token_counts[f"{family}_tokens"].detach().clone()
+        count = self._local_loss_tokens().detach().clone()
         mesh = self.mesh.dp_cp_mesh
         if mesh is not None and mesh.size() > 1:
             count = all_reduce(count.to(self.device), op="sum", group=mesh.get_group())
@@ -1516,6 +1541,12 @@ class BaseTrainer(Stateful, ABC):
         Returns:
             Normalized loss and the global gradient norm before clipping.
         """
+        if self._optimizer_in_graph:
+            denominator = self.graph_compiler.last_gradient_divisor.item()
+            for name in self.loss_names:
+                loss_dict[name] /= denominator
+            norm = self.graph_compiler.last_grad_norm
+            return loss / denominator, norm if norm is not None else 0.0
         if self._optimizer_needs_layouts:
             self.optimizer.bind_parameter_layouts(self.graph_compiler.optimizer_parameter_layouts)
             # The post-compile restore hook may already have bound and loaded the raw leaves.
@@ -1569,11 +1600,12 @@ class BaseTrainer(Stateful, ABC):
     def step_optimizers_and_schedulers(self) -> None:
         """Step every optimizer and scheduler, then expose the final state."""
         optimizers = self.optimizer if isinstance(self.optimizer, list) else [self.optimizer]
-        for optimizer in optimizers:
-            # Keep zeros_like dispatched so lazily created optimizer states retain DTensor metadata.
-            with SkipDTensorDispatch(no_skip={torch.zeros_like}):
-                optimizer.step()
-            optimizer.zero_grad()
+        if not self._optimizer_in_graph:
+            for optimizer in optimizers:
+                # Preserve DTensor metadata when initializing optimizer state.
+                with SkipDTensorDispatch(no_skip={torch.zeros_like}):
+                    optimizer.step()
+                optimizer.zero_grad()
         moe_monitor = getattr(self, "moe_monitor", None)
         if moe_monitor is not None:
             moe_monitor.on_step_end()
@@ -1649,6 +1681,8 @@ class BaseTrainer(Stateful, ABC):
         # token num for fixed_ce_loss in postforward
         self.begin_loss_step()
         num_micro_steps = len(micro_batches)
+        if self._optimizer_in_graph and num_micro_steps != 1:
+            raise ValueError("compile.optimizer_in_graph requires a single microbatch")
         if getattr(self.model, "_hp_pipeline_partition", None) is not None or self.graph_pipeline_enabled:
             batches = ((batch, {name: batch[name] for name in ("labels", "shift_labels", "loss_mask")
                                 if name in batch}) for batch in micro_batches)

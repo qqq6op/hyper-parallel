@@ -47,8 +47,10 @@ from torch.distributed.distributed_c10d import (
 )
 from torch.utils._pytree import tree_flatten
 
+from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, init_device_mesh
 from hyper_parallel.core.dtensor.layout import Layout
+from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, StridedShard
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed.mesh import MeshContext
@@ -64,6 +66,7 @@ from .pass_config import (
     build_pass_config_from_trainer_config,
     normalize_dp_mode,
 )
+from .passes.optimizer_pass import OptimizerPass
 from .passes.pipeline import PassPipeline
 from .passes.inductor_pass import validate_inductor_backend
 from .passes.parallel.fsdp_pass import FsdpParamSpec, FsdpPlan
@@ -120,6 +123,10 @@ class GraphCompiler:
         mesh_context: Optional[Any] = None,
         dynamic: Optional[bool] = None,
         source_shard_info: Optional[dict] = None,
+        optimizer: Optional[torch.optim.Optimizer | ChainedOptimizer | Float16OptimizerWithFloat16Params] = None,
+        gradient_divisor: float = 1.0,
+        max_grad_norm: float = 0.0,
+        normalize_by_tokens: bool = False,
     ) -> None:
         """
         Args:
@@ -141,6 +148,13 @@ class GraphCompiler:
             dynamic: Enable symbolic tracing of marked dimensions. Defaults to trainer_config.compile.dynamic.
             source_shard_info: Source placements and meshes returned by apply_sharding_plan,
                 before FSDP cuts the localized parameters.
+            optimizer: Optional optimizer for a single-microbatch joint train_step.
+                For FP32 master weights use a deferred Float16OptimizerWithFloat16Params
+                or set trainer_config.optimizer.fp32_main_params before compiling.
+            gradient_divisor: Default divisor, overridable per train_step.
+            max_grad_norm: Global L2 clipping threshold. Zero disables clipping.
+            normalize_by_tokens: Sum local valid-token counts over FSDP in the graph.
+                The loss must be a local sum scaled by DP size to compensate FSDP averaging.
         """
         if (getattr(mesh_context, "vp_size", 1) > 1
                 or any("vp" in (getattr(mesh, "mesh_dim_names", ()) or ())
@@ -154,6 +168,26 @@ class GraphCompiler:
             raise ValueError("dynamic must be a bool")
         self.model = model
         self.train_fn = train_fn
+        self._fp32_main_params = (
+            isinstance(optimizer, Float16OptimizerWithFloat16Params)
+            or getattr(getattr(trainer_config, "optimizer", None), "fp32_main_params", False)
+        )
+        self._optimizer_pass = (
+            OptimizerPass(optimizer, model, self._fp32_main_params) if optimizer is not None else None
+        )
+        if not 0 < gradient_divisor < float("inf"):
+            raise ValueError("gradient_divisor must be finite and positive")
+        if not math.isfinite(max_grad_norm) or max_grad_norm < 0:
+            raise ValueError("max_grad_norm must be finite and nonnegative")
+        if (normalize_by_tokens or max_grad_norm or gradient_divisor != 1) and optimizer is None:
+            raise ValueError("Joint gradient processing requires an optimizer")
+        if normalize_by_tokens and gradient_divisor != 1:
+            raise ValueError("Token normalization and a fixed divisor are mutually exclusive")
+        self._gradient_divisor = gradient_divisor
+        self._normalize_by_tokens = normalize_by_tokens
+        self._max_grad_norm = max_grad_norm
+        self.last_grad_norm: Optional[torch.Tensor] = None
+        self.last_gradient_divisor: Optional[torch.Tensor] = None
         # Snapshot the pre-partition parameter identities: graph PP prunes
         # foreign-stage modules in place, and later optimizer cleanup must only
         # drop parameters that were actually removed, never unrelated
@@ -203,7 +237,6 @@ class GraphCompiler:
         # the same type (``False`` -> ``True``) must fail instead of silently
         # replaying the first branch.
         self._pp_input_leaf_values: Optional[List[Any]] = None
-        self._fp32_main_params = getattr(getattr(trainer_config, "optimizer", None), "fp32_main_params", False)
         self._mixed_precision: Optional[GraphMixedPrecision] = None
         self._requires_replica_sync: Optional[bool] = None
         self._replica_sync_prepared = False
@@ -532,6 +565,12 @@ class GraphCompiler:
         self._layout_signature = None
 
         self._mixed_precision = self._build_mixed_precision()
+        if self._optimizer_pass is not None:
+            config = self.pass_config
+            if (config.pp_enabled
+                    or config.inductor_mode != "off" or config.aclgraph_mode != "off"
+                    or self._should_defer_replica_all_reduce() or config.dp_mode != "fsdp"):
+                raise ValueError("Joint optimization requires plain FX with immediate FSDP reduction and no PP")
         joint_graph = trace_model_graph(
             self.model, self.train_fn, inputs, **self._trace_kwargs()
         )
@@ -555,7 +594,27 @@ class GraphCompiler:
             joint_graph.input_guards.refresh()
         self._joint_graph = joint_graph
         hooks, self._post_compile_hooks = self._post_compile_hooks, []
+        if self._optimizer_pass is not None:
+            hooks.insert(0, self._append_optimizer)
         self._run_post_compile_hooks([self._init_replica_gradients, *hooks])
+
+    def _append_optimizer(self) -> None:
+        """Bind master weights only after FSDP has finalized the local parameter shards."""
+        token_group = None
+        if self._normalize_by_tokens:
+            # Count each sample once, independent of TP replicas and expert ownership.
+            if self._mesh_context is not None:
+                mesh = self._mesh_context.dp_cp_mesh
+                if mesh is not None and mesh.size() > 1:
+                    token_group = mesh.get_group().group_name
+            elif self.pass_config.fsdp_enabled and self._fsdp_mesh is not None:
+                token_group = self._registered_group_name("fsdp")
+        if self._fp32_main_params:
+            self._optimizer_pass.bind_main_params(self.optimizer_parameter_layouts)
+        self._optimizer_pass.apply(
+            self._joint_graph, self.model, self.parameter_layouts if self._max_grad_norm else None,
+            self._max_grad_norm, self._normalize_by_tokens, token_group, self._mixed_precision,
+        )
 
     def _run_post_compile_hooks(self, hooks: List[Callable[[], None]]) -> None:
         """Keep a failed initialization from exposing a partially restored graph."""
@@ -677,6 +736,49 @@ class GraphCompiler:
         if new_step and self._replica_gradients is not None:
             self._replica_gradients.reset()
 
+    def train_step(
+        self, *, gradient_divisor: float | torch.Tensor | None = None,
+        local_token_count: int | torch.Tensor | None = None, **inputs: Any,
+    ) -> tuple[torch.Tensor, dict]:
+        """Run one joint update and return the raw loss and named metrics.
+
+        Pass a positive global gradient_divisor, or a local integer count when
+        normalize_by_tokens is enabled. Counts are summed and clamped to one.
+        last_grad_norm holds the global pre-clip norm when clipping is enabled.
+        """
+        if self._optimizer_pass is None:
+            raise RuntimeError("train_step requires an optimizer at construction")
+        if self._post_compile_error is not None:
+            raise RuntimeError("Graph initialization failed") from self._post_compile_error
+        if self._normalize_by_tokens:
+            if local_token_count is None or gradient_divisor is not None:
+                raise ValueError("Token normalization requires only local_token_count")
+            value = torch.as_tensor(local_token_count, device=self.device)
+            if value.dtype not in (torch.int32, torch.int64):
+                raise ValueError("local_token_count must be an integer")
+            if isinstance(local_token_count, int) and local_token_count < 0:
+                raise ValueError("local_token_count cannot be negative")
+            value = value.to(torch.int64)
+        else:
+            if local_token_count is not None:
+                raise ValueError("local_token_count requires normalize_by_tokens=True")
+            divisor = self._gradient_divisor if gradient_divisor is None else gradient_divisor
+            if not isinstance(divisor, torch.Tensor) and not 0 < divisor < float("inf"):
+                raise ValueError("gradient_divisor must be finite and positive")
+            value = torch.as_tensor(divisor, device=self.device, dtype=torch.float32)
+        if value.ndim != 0:
+            raise ValueError("Expected a scalar count or divisor")
+        if isinstance(gradient_divisor, torch.Tensor):
+            torch._assert_async(torch.isfinite(value) & (value > 0), "gradient_divisor must be finite and positive")
+        if self._joint_graph is None:
+            self.compile(**inputs)
+        loss, outputs, metrics = run_traced_graph(
+            self._joint_graph, self.model, inputs, optimizer_inputs=[value, *self._optimizer_pass.inputs()],
+        )
+        self.last_gradient_divisor, self.last_grad_norm, *updates = outputs
+        self._optimizer_pass.commit(updates)
+        return loss, metrics
+
     def forward_backward(self, **inputs: Any) -> Any:
         """
         Execute one compiled forward+backward step.
@@ -698,6 +800,8 @@ class GraphCompiler:
             the gradients (empty when ``train_fn`` returned a bare loss
             tensor).
         """
+        if self._optimizer_pass is not None:
+            raise RuntimeError("Use train_step for joint optimization")
         if self._post_compile_error is not None:
             raise RuntimeError(
                 "Graph post-compile initialization failed; rebuild the trainer"

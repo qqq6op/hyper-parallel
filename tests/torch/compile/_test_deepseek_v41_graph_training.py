@@ -138,7 +138,9 @@ def _write_packing_inputs(directory: Path) -> Path:
     return data_path
 
 
-def _build_config(directory: Path, cp_size: int = 1, *, vision: bool = False) -> TrainerConfig:
+def _build_config(
+    directory: Path, cp_size: int = 1, *, vision: bool = False, joint_adamw: Optional[bool] = None,
+) -> TrainerConfig:
     """Use the packaged recipe with a small workload for text and image training."""
     model_config = _write_model_assets(directory)
     data_path = _write_packing_inputs(directory)
@@ -163,6 +165,15 @@ def _build_config(directory: Path, cp_size: int = 1, *, vision: bool = False) ->
         if cp_size == 2:
             config["accelerator"].update(tp_size=1, ep_size=1, sequence_parallel=False)
             config["fsdp_config"].update(dp_shard_size=1, edp_shard_size=1)
+    if joint_adamw is not None:
+        config["training"].update(global_batch_size=4, enable_full_determinism=True)
+        config["compile"]["optimizer_in_graph"] = joint_adamw
+        config["lr_scheduler"]["lr_decay_style"] = "linear"
+        config["optimizer"] = {
+            "_target_": "hyper_parallel.components.optim.builders.AdamW",
+            "adamw_config": config["optimizer"]["adamw_config"],
+            "fp32_main_params": False,
+        }
     if vision:
         _configure_images(config, directory)
     return resolve_config(config)
@@ -247,6 +258,20 @@ def test_deepseek_v41_graph_training(tmp_path: Path, cp_size: int) -> None:
     assert packing.checked_batches == expected_batches, (
         f"Checked {packing.checked_batches} of {expected_batches} batches"
     )
+
+
+def test_deepseek_v41_joint_adamw(tmp_path: Path) -> None:
+    """Run packed TP2/EP2/FSDP4 updates through the Trainer and guard against a second step."""
+    trainer = TextTrainer(_build_config(tmp_path, joint_adamw=True))
+    trainer.train()
+    base = trainer.base
+    graph = base.graph_compiler.joint_graph.graph_module
+    assert graph.fsdp_sharded_param_names
+    assert any(node.target == torch.ops.aten._fused_adamw_.default for node in graph.graph.nodes)
+    assert base.state.global_step == _TRAIN_STEPS
+    for leaf in base.optimizer.chained_optimizers:
+        assert leaf.state
+        assert all(group["step"] == _TRAIN_STEPS for group in leaf.param_groups)
 
 
 def _configure_images(config: dict, directory: Path) -> None:

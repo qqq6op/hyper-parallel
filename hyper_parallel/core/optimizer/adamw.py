@@ -25,12 +25,12 @@ def adamw(
         exp_avgs: List[torch.Tensor],
         exp_avg_sqs: List[torch.Tensor],
         max_exp_avg_sqs: List[torch.Tensor],
-        step: int,
+        step: int | torch.Tensor,
         *,
         amsgrad: bool,
         beta1: float,
         beta2: float,
-        lr: float,
+        lr: float | torch.Tensor,
         weight_decay: float,
         eps: float,
         maximize: bool
@@ -38,7 +38,7 @@ def adamw(
     r"""Functional API that performs AdamW algorithm computation.
     See :class:`~torch.optim.AdamW` for details.
     """
-    step_tensor = torch.tensor(step, dtype=torch.float32, device=params[0].device)
+    step_tensor = torch.as_tensor(step, dtype=torch.float32, device=params[0].device)
     state_steps = [step_tensor] * len(params)
 
     torch._fused_adamw_(  # pylint: disable=protected-access
@@ -109,14 +109,15 @@ class AdamW(torch.optim.Optimizer):
 
             amsgrad = group['amsgrad']
             beta1, beta2 = group['betas']
-            group['step'] = (group.get('step') or 0) + 1
+            previous = group.get('step')
+            group['step'] = 1 if previous is None else previous + 1
 
             current_rank_params = group['params']
             for p in current_rank_params:
                 if p.grad is None:
                     continue
 
-                if p.grad.data.is_sparse:
+                if p.grad.is_sparse:
                     raise RuntimeError('AdamW does not support sparse gradients')
 
                 state = self.state[p]

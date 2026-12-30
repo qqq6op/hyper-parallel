@@ -154,6 +154,7 @@ class TestBuildOptionsFields(unittest.TestCase):
                 ("aclgraph_mode", "'off'"),
                 ("aclgraph_max_capture_regions", "0"),
                 ("aclgraph_min_capture_nodes", "0"),
+                ("optimizer_in_graph", "False"),
             ],
         )
 
@@ -216,6 +217,10 @@ class TestBuildOptionsFields(unittest.TestCase):
             CompileConfig(enabled=1)
         with self.assertRaisesRegex(TypeError, "compile.use_joint_graph must be a bool"):
             CompileConfig(use_joint_graph=1)
+        with self.assertRaisesRegex(TypeError, "compile.optimizer_in_graph must be a bool"):
+            CompileConfig(optimizer_in_graph=1)
+        with self.assertRaisesRegex(ValueError, "compile.optimizer_in_graph requires"):
+            CompileConfig(enabled=True, optimizer_in_graph=True)
         with self.assertRaisesRegex(TypeError, "compile.dvm must be a bool"):
             CompileConfig(dvm=1)
         with self.assertRaisesRegex(ValueError, "compile.mode"):

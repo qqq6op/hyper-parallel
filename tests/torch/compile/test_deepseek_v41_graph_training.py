@@ -26,6 +26,18 @@ from tests.common.mark_utils import arg_mark
     card_mark="allcards",
     essential_mark="essential",
 )
+def test_deepseek_v41_joint_adamw() -> None:
+    """Exercise Trainer-owned joint AdamW on eight ranks."""
+    worker = Path(__file__).with_name("_test_deepseek_v41_graph_training.py")
+    torchrun_case(file_name=str(worker), case_name="test_deepseek_v41_joint_adamw", num_proc=8)
+
+
+@arg_mark(
+    plat_marks=["platform_ascend910b"],
+    level_mark="level0",
+    card_mark="allcards",
+    essential_mark="essential",
+)
 def test_deepseek_v41_graph_training() -> None:
     """Train the cropped model with packing, DSA, Muon, and recomputation."""
     worker = Path(__file__).with_name("_test_deepseek_v41_graph_training.py")

@@ -800,6 +800,7 @@ def run_traced_graph(
     inputs: Dict[str, Any],
     *,
     validate_inputs: bool = True,
+    optimizer_inputs: list | None = None,
 ) -> tuple:
     """
     Execute a traced joint graph against the live model state.
@@ -823,6 +824,8 @@ def run_traced_graph(
             dtype, device, aliasing and shape guards). Disable it when the
             caller intentionally feeds a different shape than the one traced,
             as the pipeline whole-step entry does.
+        optimizer_inputs: Extra arguments for joint optimization. The middle outputs
+            then carry the divisor, optional pre-clip norm and optimizer outputs.
 
     Returns:
         tuple: (loss, grads, loss_dict) where ``grads`` aligns with the
@@ -862,6 +865,8 @@ def run_traced_graph(
         joint_graph.input_guards.validate(guard_inputs)
 
     flat_inputs = list(state_flat) + list(user_flat)
+    if optimizer_inputs is not None:
+        flat_inputs.extend(optimizer_inputs)
 
     with torch.no_grad():
         outputs = joint_graph.graph_module(*flat_inputs)
@@ -875,12 +880,13 @@ def run_traced_graph(
             if num_loss_outputs
             else {}
         )
-        grads = (
+        step_outputs = (
             list(outputs[1:len(outputs) - num_loss_outputs])
             if num_loss_outputs
             else list(outputs[1:])
         )
     else:
-        loss, grads, loss_dict = outputs, [], {}
-    _restore_unused_gradients(joint_graph, trainable, grads)
-    return loss, grads, loss_dict
+        loss, step_outputs, loss_dict = outputs, [], {}
+    if optimizer_inputs is None:
+        _restore_unused_gradients(joint_graph, trainable, step_outputs)
+    return loss, step_outputs, loss_dict
