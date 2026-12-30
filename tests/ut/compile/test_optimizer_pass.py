@@ -51,7 +51,7 @@ class TestOptimizerPass(unittest.TestCase):
                 model = nn.Linear(3, 2)
                 compiler = GraphCompiler(
                     model, _loss, PassConfig(fsdp_enabled=True, dp_mode=mode, dp_replicate_degree=2),
-                    optimizer=_chain(model), device=torch.device("cpu"), normalize_by_tokens=True,
+                    optimizer=_chain(model), device=torch.device("cpu"),
                 )
                 compiler._fsdp_mesh = object()
                 compiler._mesh_group_names.update(fsdp="shard", dp_replicate="replica")
@@ -61,15 +61,36 @@ class TestOptimizerPass(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "immediate replica synchronization"):
                     compiler.set_requires_replica_sync(False)
 
+    def test_token_count_contract(self) -> None:
+        """Compile once with a count, vary it on replay, and reject a missing count."""
+        model = nn.Linear(1, 1, bias=False)
+        model.weight.data.fill_(1)
+        compiler = GraphCompiler(
+            model, _loss, PassConfig(fsdp_enabled=False), device=torch.device("cpu"),
+            optimizer=torch.optim.SGD(model.parameters(), lr=0.25),
+        )
+        x = torch.ones(1, 1)
+        compiler.compile(x=x, local_token_count=5)
+        compiler.train_step(x=x, local_token_count=2)
+        compiler.train_step(x=x, local_token_count=0)
+        self.assertEqual(compiler.last_gradient_divisor.item(), 1)
+        self.assertEqual(model.weight.item(), 0.375)
+        with self.assertRaisesRegex(ValueError, "local_token_count"):
+            compiler.train_step(x=x)
+
     def test_mixed_updates(self):
         """Trace without mutating live state, then share one clip across heterogeneous leaves."""
         model = nn.Linear(3, 2)
         reference = copy.deepcopy(model)
         chain, eager = _chain(model), _chain(reference)
-        compiler = GraphCompiler(model, _loss, PassConfig(fsdp_enabled=False), optimizer=chain,
-                                 device=torch.device("cpu"), max_grad_norm=0.1)
+        compiler = GraphCompiler(model, _loss, PassConfig(fsdp_enabled=False, max_grad_norm=0.1),
+                                 optimizer=chain, device=torch.device("cpu"))
         x = torch.arange(6, dtype=torch.float32).view(2, 3)
         compiler.compile(x=x)
+        nodes = compiler.joint_graph.graph_module.graph.nodes
+        self.assertFalse(any(node.target == "optimizer_local_token_count" for node in nodes))
+        with self.assertRaisesRegex(ValueError, "local_token_count"):
+            compiler.train_step(x=x, local_token_count=1)
         adam = chain.optimizers_dict["adamw"]
         self.assertFalse(adam.state)
         self.assertNotIn("step", adam.param_groups[0])

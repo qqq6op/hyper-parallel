@@ -336,6 +336,7 @@ class PassConfig:
             fusion (``selective.group_swap``).
         ac_selective_cpu_pool_mb: Optional pinned host pool size, in MiB, for
             the selective swap domain (``selective.cpu_pool``).
+        max_grad_norm: Global L2 clipping threshold for joint updates. Zero disables clipping.
         aclgraph_mode: NPU joint-graph capture: ``"off"`` (default),
             ``"static"`` (reject changed replay inputs), or ``"dynamic"``
             (coordinate recapture across ranks). Host work stays eager.
@@ -393,6 +394,7 @@ class PassConfig:
     aclgraph_mode: str = "off"
     aclgraph_max_capture_regions: int = 0
     aclgraph_min_capture_nodes: int = 0
+    max_grad_norm: float = 0.0
 
     def __post_init__(self) -> None:
         self.dp_mode = normalize_dp_mode(self.dp_mode)
@@ -410,6 +412,8 @@ class PassConfig:
                 checkpointing mode / layer selector.
         """
         self._validate_flags()
+        if not math.isfinite(self.max_grad_norm) or self.max_grad_norm < 0:
+            raise ValueError("max_grad_norm must be finite and nonnegative")
         self._validate_dp()
         self._validate_pp()
         self._validate_ac()
@@ -1414,7 +1418,9 @@ def build_pass_config_from_trainer_config(
     ) = _project_pipeline_parallel(config)
 
     dvm_enabled = _resolve_dvm_backend(compile_config)
+    joint = getattr(compile_config, "optimizer_in_graph", False)
     return PassConfig(
+        max_grad_norm=config.training.max_grad_norm if joint else 0.0,
         enable_overlap=enable_overlap,
         fsdp_enabled=fsdp_enabled,
         fsdp_degree=fsdp_degree,

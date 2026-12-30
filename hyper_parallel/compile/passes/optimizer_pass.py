@@ -28,6 +28,8 @@ from hyper_parallel.components.optim.mixed_precision_optimizer import Float16Opt
 from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.core.optimizer.parameter_views import needs_parameter_layout
+from hyper_parallel.core.optimizer.replica_dedup_optimizer import ShardedOptimizer
+from hyper_parallel.core.optimizer.replica_dedup_planner import Shard, Window
 from hyper_parallel.core.utils.clip_grad import _per_tensor_norms
 
 
@@ -98,20 +100,70 @@ def _inline_update(
     return tuple(graph.graph_copy(update, mapping))
 
 
+def _interval(graph, tensor, start, length):
+    flat = graph.call_method("reshape", (tensor, -1))
+    return graph.call_method("narrow", (flat, 0, start, length))
+
+
+def _owned_view(graph: fx.Graph, value: fx.Node, shard: Shard) -> fx.Node:
+    if shard.flat:
+        return _interval(graph, value, shard.start, shard.param.numel())
+    # Whole matrix updates exclude FSDP tail padding.
+    if shard.model.ndim and shard.local.shape[0] < shard.model.shape[0]:
+        return graph.call_method("narrow", (value, 0, 0, shard.local.shape[0]))
+    return value
+
+
+def _sync_window(graph: fx.Graph, parameters: dict, window: Window) -> None:
+    """Replay the planner's padded Flat gather or single-owner Whole broadcast in model precision."""
+    domain = window.domain
+    # Pack directly from owner storage. copy_ casts FP32 masters to model precision.
+    buffer = None
+    if domain.group is not None:
+        model = next(window.parts()).shard.model
+        buffer = graph.call_method("new_zeros", (parameters[model], (window.width,)))
+    for part in window.local_parts:
+        shard = part.shard
+        if buffer is None:
+            if shard.param.dtype == shard.model.dtype:
+                continue  # The optimizer updated a view of model storage.
+            dst = _interval(graph, parameters[shard.model], part.start, part.length)
+        else:
+            dst = graph.call_method("narrow", (buffer, 0, part.offset, part.length))
+        src = _interval(graph, parameters[shard.param], part.start - shard.start, part.length)
+        graph.call_function(torch.ops.aten.copy_.default, (dst, src))
+    if buffer is None:
+        return
+    group = domain.group.group_name
+    if window.source is None:
+        handle = graph.call_function(_c10d_functional.all_gather_into_tensor, (buffer, len(domain.ranks), group))
+    else:
+        source = domain.gather_order[window.source]
+        handle = graph.call_function(_c10d_functional.broadcast, (buffer, source, group))
+    result = graph.call_function(_c10d_functional.wait_tensor, (handle,))
+    for owner, parts in window.segments.items():
+        offset = domain.gather_order[owner] * window.width if window.source is None else 0
+        for part in parts:
+            src = graph.call_method("narrow", (result, 0, offset + part.offset, part.length))
+            dst = _interval(graph, parameters[part.shard.model], part.start, part.length)
+            graph.call_function(torch.ops.aten.copy_.default, (dst, src))
+
+
 class OptimizerPass:
     """Prepare gradients once and inline optimizer updates into the same FX graph."""
 
     def __init__(
-        self, optimizer: torch.optim.Optimizer | ChainedOptimizer | Float16OptimizerWithFloat16Params,
+        self,
+        optimizer: torch.optim.Optimizer | ChainedOptimizer | Float16OptimizerWithFloat16Params | ShardedOptimizer,
         model: torch.nn.Module, fp32_main_params: bool,
     ) -> None:
         self._wrapper = None
         self._masters = ()
-        if isinstance(optimizer, Float16OptimizerWithFloat16Params):
+        if isinstance(optimizer, (Float16OptimizerWithFloat16Params, ShardedOptimizer)):
             self._wrapper = optimizer
             optimizer = optimizer.optimizer
             if optimizer.parameter_views is None:
-                raise ValueError("Call defer_parameter_binding() before constructing the FP32 main wrapper")
+                raise ValueError("Call defer_parameter_binding() before constructing the optimizer wrapper")
         else:
             leaves = optimizer.chained_optimizers if isinstance(optimizer, ChainedOptimizer) else [optimizer]
             if fp32_main_params or any(needs_parameter_layout(leaf) for leaf in leaves):
@@ -140,6 +192,12 @@ class OptimizerPass:
         """Reuse eager layout binding, including Muon ownership and FP32 master weights."""
         target = self._wrapper if self._wrapper is not None else self.optimizer
         target.bind_parameter_layouts(layouts)
+        if isinstance(target, ShardedOptimizer):
+            self._masters = tuple(
+                shard.param for shard in target.shards.values()
+                if shard.param is not None and shard.param.dtype != shard.model.dtype
+            )
+            return
         self._masters = tuple(
             binding.optimizer for binding in self.optimizer.parameter_views.bindings if binding.owns_storage
         )
@@ -149,6 +207,9 @@ class OptimizerPass:
         with graph.inserting_before(first_op):
             for index, main in enumerate(self._masters):
                 parameters[main] = graph.placeholder(f"optimizer_main_{index}")
+        if isinstance(self._wrapper, ShardedOptimizer):
+            self._bind_owned_shards(graph, parameters, gradients, grad_dtypes)
+            return
         for binding in self.optimizer.parameter_views.bindings:
             model, param = binding.model, binding.optimizer
             if not binding.owns_storage:
@@ -165,8 +226,28 @@ class OptimizerPass:
                 grad = graph.call_method("to", (grad, param.dtype))
             gradients[param] = grad
 
+    def _bind_owned_shards(self, graph, parameters, gradients, grad_dtypes):
+        """Select owned intervals from reduced and clipped model gradients."""
+        for model, shard in self._wrapper.shards.items():
+            param = shard.param
+            grad = gradients.pop(model, None)
+            if param is None:
+                continue
+
+            if param.dtype == model.dtype:
+                parameters[param] = _owned_view(graph, parameters[model], shard)
+            if grad is not None:
+                grad = _owned_view(graph, grad, shard)
+                if grad_dtypes[model] != param.dtype:
+                    grad = graph.call_method("to", (grad, param.dtype))
+                gradients[param] = grad
+
     def _write_back(self, graph, parameters):
         """Restore storage padding and publish updated FP32 masters."""
+        if isinstance(self._wrapper, ShardedOptimizer):
+            for windows in self._wrapper.replica_sync.batches.values():
+                for window in windows:
+                    _sync_window(graph, parameters, window)
         for binding in self.optimizer.parameter_views.bindings:
             model, param = binding.model, binding.optimizer
             target = parameters[model]
@@ -182,7 +263,7 @@ class OptimizerPass:
 
     def apply(
         self, joint_graph: JointGraph, model: torch.nn.Module, layouts: dict | None,
-        max_grad_norm: float, normalize_by_tokens: bool, token_groups: tuple[str, ...],
+        max_grad_norm: float, token_groups: tuple[str, ...] | None,
         precision: GraphMixedPrecision | None,
     ) -> None:
         """Normalize final gradients, optionally clip and append one update after all reductions."""
@@ -218,16 +299,21 @@ class OptimizerPass:
                     compute, reduce = precision.parameter_dtypes[name]
                     grad_dtypes[param] = reduce or compute or param.dtype
         first_op = next(node for node in graph.nodes if node.op != "placeholder")
-        with graph.inserting_before(first_op):
-            divisor = graph.placeholder("optimizer_gradient_divisor")
-        with graph.inserting_before(output):
-            for token_group in token_groups:
-                divisor = _sum_across(graph, divisor, token_group)
-            if normalize_by_tokens:
+        # An empty tuple still normalizes locally on a single rank.
+        divisor = None
+        if token_groups is not None:
+            with graph.inserting_before(first_op):
+                divisor = graph.placeholder("optimizer_local_token_count")
+            with graph.inserting_before(output):
+                for token_group in token_groups:
+                    divisor = _sum_across(graph, divisor, token_group)
                 divisor = graph.call_function(torch.clamp_min, (divisor, 1))
+        with graph.inserting_before(output):
             for param, grad in gradients.items():
                 cast = graph.call_method("to", (grad, grad_dtypes[param]))
-                gradients[param] = graph.call_function(torch.ops.aten.div.Tensor, (cast, divisor))
+                if divisor is not None:
+                    cast = graph.call_function(torch.ops.aten.div.Tensor, (cast, divisor))
+                gradients[param] = cast
             norm = None
             if max_grad_norm:
                 norm = _clip_gradients(

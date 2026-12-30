@@ -573,6 +573,22 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         for actual, grad in zip(model.parameters(), expected_grads):
             torch.testing.assert_close(actual.grad, grad.float(), rtol=0, atol=0)
 
+    def test_cp_gradient_dtype_conversion_requires_cp_one(self) -> None:
+        """Moving the optimizer into FX must preserve the CP mixed-precision restriction."""
+        config = FSDP2Config(
+            wrapper_class=["Linear"], mix_precision=FSDP2MixedPrecisionConfig(reduce_dtype="float32"),
+        )
+        for joint in (False, True):
+            with self.subTest(joint=joint):
+                model = nn.Sequential(_make_model()).bfloat16()
+                compiler = GraphCompiler(
+                    model, _mse_train_fn, PassConfig(fsdp_enabled=True), device=torch.device("cpu"),
+                    mesh_context=MeshContext(cp_size=2), trainer_config=SimpleNamespace(fsdp_config=config),
+                    optimizer=torch.optim.SGD(model.parameters(), lr=0.1) if joint else None,
+                )
+                with self.assertRaisesRegex(ValueError, "mixed precision requires CP=1"):
+                    compiler._build_mixed_precision()
+
     def test_self_built_hsdp_accepts_gradient_dtype_conversion(self) -> None:
         """HSDP still applies the requested gradient dtype after resolving its mesh."""
         config = FSDP2Config(

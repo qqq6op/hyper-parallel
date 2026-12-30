@@ -891,15 +891,11 @@ class BaseTrainer(Stateful, ABC):
         from hyper_parallel.compile.compiler import GraphCompiler  # pylint: disable=C0415
 
         self._optimizer_in_graph = getattr(self.config.compile, "optimizer_in_graph", False)
-        update_options = {}
         if self._optimizer_in_graph:
             if self.num_micro_batches != 1 and self.config.accelerator.pp_size == 1:
                 raise ValueError("compile.optimizer_in_graph requires one microbatch outside graph PP")
             if self.config.optimizer.swap.enabled or self.model_integration.runtime_enabled:
                 raise ValueError("compile.optimizer_in_graph does not support optimizer swap or integration monitoring")
-            update_options = dict(
-                optimizer=self.optimizer, normalize_by_tokens=True, max_grad_norm=self.config.training.max_grad_norm,
-            )
         self.graph_compiler = GraphCompiler(
             model=self.model,
             train_fn=self._graph_train_fn,
@@ -907,7 +903,7 @@ class BaseTrainer(Stateful, ABC):
             device=self.device,
             mesh_context=self.mesh,
             source_shard_info=getattr(self.model, "_source_shard_info", None),
-            **update_options,
+            optimizer=self.optimizer if self._optimizer_in_graph else None,
         )
         batch_runtime = getattr(self, "get_batch", None)
         runtime_adapter = getattr(batch_runtime, "runtime_input_adapter", None)

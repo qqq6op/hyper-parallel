@@ -404,6 +404,19 @@ class TestGraphModeIntegration(unittest.TestCase):
         self.assertTrue(compiler.pass_config.fsdp_enabled)
         self.assertEqual(compiler.pass_config.fsdp_degree, 4)
 
+    def test_joint_gradient_policy(self):
+        """Only the in-graph optimizer consumes the Trainer's clipping threshold."""
+        config = SimpleNamespace(
+            compile=CompileConfig(enabled=True, use_joint_graph=True),
+            fsdp_config=FSDP2Config(dp_shard_size=1),
+            training=TrainingConfig(max_grad_norm=0.25),
+            accelerator=AcceleratorConfig(),
+        )
+        for joint in (False, True):
+            config.compile.optimizer_in_graph = joint
+            policy = build_pass_config_from_trainer_config(config)
+            self.assertEqual(policy.max_grad_norm, 0.25 if joint else 0.0)
+
     def test_graphcompiler_prefers_explicit_pass_config(self):
         """An explicit pass config should override trainer topology inference."""
         trainer_config = SimpleNamespace(

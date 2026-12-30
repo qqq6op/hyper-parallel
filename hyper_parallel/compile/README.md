@@ -547,90 +547,52 @@ for batch in dataloader:
     optimizer.zero_grad()
 ```
 
-### Trainer with AdamW or Muon in the joint graph
+### Optimizer in the joint graph
 
-Set `compile.optimizer_in_graph` to run forward, backward, token normalization,
-global gradient clipping and optimizer updates in one FX graph. The default is
-`false`. The Trainer advances the learning-rate scheduler once after each update.
-
-For the eight-rank DeepSeek V4.1 demo, keep TP2, EP2, FSDP4 and the existing
-packing and dynamic-shape settings. Merge the following training and compile
-fields into `examples/dsv41_graph/train_demo_graph_muon.yaml`. Keep its Muon
-optimizer section for Muon plus AdamW, or replace that section with the
-`optimizer` block below for AdamW alone.
+By default, the Trainer runs the optimizer after the forward and backward
+graph returns. Enable `compile.optimizer_in_graph` to include gradient
+normalization, global gradient clipping and the parameter update in the
+same FX graph. The Trainer still advances the learning-rate scheduler once
+per training step.
 
 ```yaml
-training:
-  global_batch_size: 4
-  micro_batch_size: 1
-  max_grad_norm: 1.0
 compile:
   enabled: true
   use_joint_graph: true
   optimizer_in_graph: true
-optimizer:
-  _target_: hyper_parallel.components.optim.builders.AdamW
-  fp32_main_params: false
-  adamw_config:
-    adamw_lr: 0.0001
-    adamw_weight_decay: 0.0
 ```
 
-For mixed-precision Muon, keep the recipe's BF16 model settings. Set
-`optimizer.fp32_main_params: true` and set `fsdp_config.mix_precision` to
-`{param_dtype: bfloat16, reduce_dtype: float32, cast_forward_inputs: false}`.
-The compiler binds local optimizer views after FSDP sharding. Only assigned
-owners store momentum. The graph uses the serial Muon schedule, including
-shard all-gathers, Newton–Schulz iterations and broadcasts with explicit waits.
-The eager communication overlap setting does not schedule overlap in FX.
+Keep your existing Trainer optimizer configuration. The supported builders
+are `AdamW`, `Muon` (with AdamW fallback) and `Sinkhorn` (with Muon and AdamW).
 
-Use standard Muon momentum and parameter updates, a Python scalar learning
-rate and a gradient for each Muon matrix. Custom momentum and post-update
-callbacks and `apply_lr_in_update=True` are unsupported.
+Use plain FX with immediate gradient synchronization. Inductor, DVM, ACLGraph,
+optimizer state swapping and integration monitoring are incompatible with
+this option. Without pipeline parallelism, use one microbatch per step.
+With PP, each stage updates its parameters once after the complete schedule.
 
-To add Sinkhorn to the Muon and AdamW recipe, keep both existing optimizer
-configs and merge these fields into the same optimizer section.
+**Standalone GraphCompiler**
 
-```yaml
-optimizer:
-  _target_: hyper_parallel.components.optim.builders.Sinkhorn
-  sinkhorn_config:
-    lr: 0.0001
-    steps: 11
-    param_groups:
-      - param_patterns: ['\.engram\.embed\.weight$']
-        lr: 0.0005
+Pass the optimizer to the compiler and call `train_step()` in place of
+`forward_backward()`, `optimizer.step()` and `optimizer.zero_grad()`.
+
+```python
+from hyper_parallel.core.optimizer import AdamW
+
+optimizer = AdamW(model.parameters(), lr=1e-4)
+compiler = GraphCompiler(
+    model=model,
+    train_fn=train_fn,
+    pass_config=pass_config,
+    optimizer=optimizer,
+)
+
+for batch in dataloader:
+    loss, metrics = compiler.train_step(**batch)
 ```
 
-Sinkhorn balances dense 2D matrices using global dimensions and reduces
-norm statistics over the corresponding row or column shard groups. Momentum
-stays in FP32 even for BF16 weights. Use Python scalar learning rates, which
-can change between steps. Keep the balancing settings fixed after tracing.
-
-DDP and HSDP reduce replica gradients inside the graph before normalization
-and clipping. HSDP first reduces and scatters gradients across shards. With
-the standalone compiler, token counts cover both shard and replica groups.
-The default DP gradient reduction still averages gradients. For a global
-per-token mean with plain DDP or HSDP, multiply the local summed loss by
-the DP size before backward, as the Trainer does. Pass the unscaled local
-token count to the compiler.
-
-Without PP, use one microbatch per step. TP and CP ranks share a sample.
-The example above counts four samples per step. With CP, count valid tokens
-on the local sequence slice. The graph sums these counts across the DP and CP
-ranks and synchronizes replica gradients before the update.
-
-With PP, set `compile.dynamic: false` and use a fixed number of static-shaped
-microbatches with sum gradient reduction. Each stage's FX graph runs the
-pipeline schedule, then updates only that stage's parameters once. Clipping
-sums squared stage norms across the pipeline before scaling gradients.
-
-Direct compiler users call `train_step(local_token_count=..., **inputs)` or
-`train_step_micro_batches(micro_batches, local_token_count=...)` for PP.
-With token normalization enabled, pass the local valid-token total for the
-entire step. Omit the outer optimizer step. Set `max_grad_norm` to zero to
-skip clipping. Deferred replica reduction, optimizer swapping, integration
-monitoring, Inductor and ACLGraph are unsupported in this mode.
+For PP, pass all microbatches for the step to `train_step_micro_batches()`.
+The standalone API also supports plain `torch.optim.SGD` with a fixed scalar
+learning rate and no momentum.
 
 ## Dynamic input shapes
 

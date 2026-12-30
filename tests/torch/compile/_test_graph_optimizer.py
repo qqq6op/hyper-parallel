@@ -27,12 +27,13 @@ from torch import nn
 
 from hyper_parallel.compile import GraphCompiler, PassConfig
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
-from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
+from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer, defer_replica_planning
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, init_device_mesh
 from hyper_parallel.core.dtensor.dtensor import DTensor, SkipDTensorDispatch
 from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, StridedShard
-from hyper_parallel.core.optimizer import get_hyper_optimizer
+from hyper_parallel.core.optimizer import ReplicaDedupConfig, ShardedOptimizer, get_hyper_optimizer
+from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
 from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.utils.clip_grad import clip_grad_norm_
 from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
@@ -194,6 +195,74 @@ def _grouped_adamw(model):
     ])
 
 
+def _sharded_optimizer(model):
+    with defer_replica_planning():
+        chain = get_hyper_optimizer(model, [model[0].weight, model[2].weight],
+                                    [{"params": [model[0].bias, model[2].bias]}],
+                                    muon_kwargs={"lr": 0.01}, adamw_kwargs={"lr": 0.01})
+    chain.defer_parameter_binding()
+    return ShardedOptimizer(chain, ReplicaDedupConfig(), fp32=True)
+
+
+def test_joint_sharded_optimizer() -> None:
+    """Compare Flat and Whole updates with graph-external replica deduplication."""
+    rank = int(os.environ["LOCAL_RANK"])
+    torch_npu.npu.set_device(rank)
+    dist.init_process_group("hccl")
+    device = torch.device(f"npu:{rank}")
+    torch.manual_seed(2026)
+    model = nn.Sequential(nn.Linear(16, 31), nn.ReLU(), nn.Linear(31, 8)).to(device, torch.bfloat16)
+    reference = copy.deepcopy(model)
+    joint, eager = _sharded_optimizer(model), _sharded_optimizer(reference)
+    config = SimpleNamespace(
+        optimizer=SimpleNamespace(fp32_main_params=True),
+        fsdp_config=FSDP2Config(wrapper_class=["Linear"], mix_precision=FSDP2MixedPrecisionConfig(
+            param_dtype="bfloat16", reduce_dtype="float32", cast_forward_inputs=True,
+        )),
+    )
+
+    def compiler_for(module, optimizer=None):
+        passes = PassConfig(dp_mode="hsdp", fsdp_degree=2, max_grad_norm=0.1 if optimizer else 0.0)
+        return GraphCompiler(module, _joint_loss, passes, device=device, trainer_config=config, optimizer=optimizer)
+
+    compiler, baseline = compiler_for(model, joint), compiler_for(reference)
+    try:
+        for step in range(2):
+            rng = torch.Generator().manual_seed(100 + rank + 10 * step)
+            value = torch.randn(8, 16, generator=rng).to(device)
+            target = torch.randn(8, 8, generator=rng).to(device)
+            expected, _ = baseline.forward_backward(value=value, target=target)
+            eager.bind_parameter_layouts(baseline.optimizer_parameter_layouts)
+            norm = clip_grad_norm_(reference, 0.1, parameter_layouts=baseline.parameter_layouts)
+            eager.step()
+            eager.zero_grad()
+            loss, _ = compiler.train_step(value=value, target=target)
+            torch.testing.assert_close(loss, expected, rtol=0, atol=0)
+            torch.testing.assert_close(compiler.last_grad_norm, norm, rtol=0, atol=0)
+            for param, ref in zip(model.parameters(), reference.parameters(), strict=True):
+                torch.testing.assert_close(param, ref, rtol=0, atol=0)
+                owned, other = joint.shards[param].param, eager.shards[ref].param
+                assert (owned is None) == (other is None)
+                if owned is not None:
+                    torch.testing.assert_close(to_local_if_dtensor(owned), to_local_if_dtensor(other), rtol=0, atol=0)
+            for leaf, ref in zip(joint.chained_optimizers, eager.chained_optimizers, strict=True):
+                assert len(leaf.state) == len(ref.state)
+                for group, expected_group in zip(leaf.param_groups, ref.param_groups, strict=True):
+                    assert group["step"] == expected_group["step"] == step + 1
+                    for param, other in zip(group["params"], expected_group["params"], strict=True):
+                        for key, slot in ref.state.get(other, {}).items():
+                            torch.testing.assert_close(to_local_if_dtensor(leaf.state[param][key]),
+                                                       to_local_if_dtensor(slot), rtol=0, atol=0)
+        targets = {node.target for node in compiler.joint_graph.graph_module.graph.nodes}
+        assert torch.ops._c10d_functional.broadcast in targets
+        assert torch.ops._c10d_functional.all_gather_into_tensor in targets
+        assert all(shard.dedup_size == 2 for shard in joint.shards.values())
+    finally:
+        compiler.close()
+        baseline.close()
+        dist.destroy_process_group()
+
+
 def test_joint_fsdp_adamw() -> None:
     """Compare one FX step against graph FSDP followed by eager AdamW on the same shards."""
     rank = int(os.environ["LOCAL_RANK"])
@@ -242,8 +311,8 @@ def _check_joint_adamw(rank: int, mode: str) -> None:
         joint_chain.defer_parameter_binding()
         joint_optimizer = Float16OptimizerWithFloat16Params(joint_chain, model)
     compiler = GraphCompiler(
-        model, _joint_loss, PassConfig(), device=device, optimizer=joint_optimizer, trainer_config=config,
-        gradient_divisor=4.0, max_grad_norm=0.1,
+        model, _joint_loss, PassConfig(max_grad_norm=0.1), device=device,
+        optimizer=joint_optimizer, trainer_config=config,
     )
     update_dtype = torch.bfloat16 if mode == "bf16_storage" else torch.float32
     baseline = GraphCompiler(reference, _joint_loss, PassConfig(), device=device, trainer_config=config)
@@ -264,8 +333,10 @@ def _check_joint_adamw(rank: int, mode: str) -> None:
         norm = clip_grad_norm_(reference, 0.1, parameter_layouts=baseline.parameter_layouts)
         eager_step.step()
         eager_step.zero_grad()
-        override = (None, torch.tensor(divisor, device=device), divisor)[step]
-        loss, metrics = compiler.train_step(value=value, target=target, gradient_divisor=override)
+        count = int(divisor) if rank == 0 else 0
+        if step == 1:
+            count = torch.tensor(count, device=device)
+        loss, metrics = compiler.train_step(value=value, target=target, local_token_count=count)
         torch.testing.assert_close(compiler.last_grad_norm, norm, rtol=0, atol=0)
         assert compiler.last_gradient_divisor.item() == divisor
         torch.testing.assert_close(loss, expected, rtol=0, atol=0)
