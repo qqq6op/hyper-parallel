@@ -27,6 +27,7 @@ from torch.distributed.tensor import DTensor as TorchDTensor, Replicate as Torch
 from torch.distributed.tensor import distribute_tensor as torch_distribute_tensor
 
 from hyper_parallel import DTensor, SkipDTensorDispatch, distribute_tensor, init_device_mesh
+from hyper_parallel.compile import GraphCompiler, PassConfig
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.components.optim import Sinkhorn as SinkhornBuilder
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
@@ -85,6 +86,35 @@ def _run_sinkhorn_layout(mesh, placements, shape, distribute=distribute_tensor):
         torch.testing.assert_close(state.to_local(), expected_momentum, rtol=1e-5, atol=1e-6)
         if iteration == 1:
             optimizer.load_state_dict(_clone_state(optimizer.state_dict()))
+
+
+def test_joint_sinkhorn_4p() -> None:
+    """Compare padded FSDP shards and their momentum with a full-matrix reference."""
+    _init()
+    torch.manual_seed(19)
+    model = nn.Linear(8, 13, bias=False, device="npu")
+    reference = copy.deepcopy(model)
+    optimizer = Sinkhorn(model.parameters())
+    eager = Sinkhorn(reference.parameters())
+    compiler = GraphCompiler(model, lambda m, grad: (m.weight * grad).sum(), PassConfig(fsdp_enabled=True),
+                             optimizer=optimizer, device=model.weight.device)
+    try:
+        for lr in (0.04, 0.01):
+            gradient = torch.randn_like(reference.weight)
+            gradient[0].zero_()
+            gradient[1].mul_(1e-8)
+            reference.weight.grad = gradient.clone()
+            for opt in (eager, optimizer):
+                opt.param_groups[0]["lr"] = lr
+            eager.step()
+            compiler.train_step(grad=gradient)
+            param = optimizer.param_groups[0]["params"][0]
+            shard = slice(4 * dist.get_rank(), 4 * (dist.get_rank() + 1))
+            torch.testing.assert_close(param.to_local(), reference.weight[shard], rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(optimizer.state[param]["momentum_buffer"].to_local(),
+                                       eager.state[reference.weight]["momentum_buffer"][shard], rtol=1e-5, atol=1e-6)
+    finally:
+        compiler.close()
 
 
 def test_sinkhorn_layouts_4p():

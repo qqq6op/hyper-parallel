@@ -33,5 +33,6 @@ def test_sinkhorn_and_head_wise_e2e():
     """
     parallel_run([
         TorchCase(_WORKER, "test_sinkhorn_layouts_4p", None, 4),
+        TorchCase(_WORKER, "test_joint_sinkhorn_4p", None, 4),
         TorchCase(_WORKER, "test_head_wise_and_chain_checkpoint_4p", None, 4),
     ])

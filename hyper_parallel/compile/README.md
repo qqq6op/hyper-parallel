@@ -588,6 +588,25 @@ Use standard Muon momentum and parameter updates, a Python scalar learning
 rate and a gradient for each Muon matrix. Custom momentum and post-update
 callbacks and `apply_lr_in_update=True` are unsupported.
 
+To add Sinkhorn to the Muon and AdamW recipe, keep both existing optimizer
+configs and merge these fields into the same optimizer section.
+
+```yaml
+optimizer:
+  _target_: hyper_parallel.components.optim.builders.Sinkhorn
+  sinkhorn_config:
+    lr: 0.0001
+    steps: 11
+    param_groups:
+      - param_patterns: ['\.engram\.embed\.weight$']
+        lr: 0.0005
+```
+
+Sinkhorn balances dense 2D matrices using global dimensions and reduces
+norm statistics over the corresponding row or column shard groups. Momentum
+stays in FP32 even for BF16 weights. Use Python scalar learning rates, which
+can change between steps. Keep the balancing settings fixed after tracing.
+
 DDP and HSDP reduce replica gradients inside the graph before normalization
 and clipping. HSDP first reduces and scatters gradients across shards. With
 the standalone compiler, token counts cover both shard and replica groups.

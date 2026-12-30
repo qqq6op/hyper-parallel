@@ -26,6 +26,7 @@ from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.optimizer.dtensor_compat import (
     device_meshes_are_compatible, is_dtensor, to_local_if_dtensor,
 )
+from hyper_parallel.core.optimizer.sinkhorn import Sinkhorn
 from hyper_parallel.core.optimizer.swap_optimizer import is_swap_optimizer
 
 
@@ -87,6 +88,11 @@ def gradient_for_param(
     if gradient_local.dtype != optimizer_local.dtype:
         prepared_gradient = prepared_gradient.to(dtype=optimizer_local.dtype)
     return prepared_gradient
+
+
+def needs_parameter_layout(leaf: torch.optim.Optimizer) -> bool:
+    """Matrix updates require global dimensions and shard groups on graph parameters."""
+    return getattr(leaf, "is_muon", False) or isinstance(leaf, Sinkhorn)
 
 
 @dataclass(frozen=True)
@@ -171,7 +177,7 @@ class OptimizerParameterViews:
         seen = set()
         replacements = []
         for leaf in optimizer.chained_optimizers:
-            use_dtensor = getattr(leaf, "is_muon", False)
+            use_dtensor = needs_parameter_layout(leaf)
             for group in leaf.param_groups:
                 for index, model in enumerate(group["params"]):
                     if model not in parameter_names:

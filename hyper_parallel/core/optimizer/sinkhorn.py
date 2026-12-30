@@ -33,12 +33,12 @@ def _sum_across(value: torch.Tensor, groups: Tuple[Any, ...]) -> torch.Tensor:
 
 
 def _distributed_norm(
-        update: torch.Tensor, dimension: int, groups: Tuple[Any, ...],
+        update: torch.Tensor, dimension: int, groups: Tuple[Any, ...], reduce_sum: Callable,
 ) -> torch.Tensor:
     """Reduce squared local norms without materializing a matrix-sized square."""
     norm = torch.linalg.vector_norm(update, dim=dimension, keepdim=True)
     if groups:
-        _sum_across(norm.square_(), groups).sqrt_()
+        norm = reduce_sum(norm.square_(), groups).sqrt_()
     return norm
 
 
@@ -159,6 +159,12 @@ class Sinkhorn(torch.optim.Optimizer):
         if "momentum_buffer" not in state:
             state["momentum_buffer"] = self._new_momentum(param)
         buffer = to_local_if_dtensor(state["momentum_buffer"])
+        update = self._balanced_update(gradient, buffer, group, param.shape, self._norm_groups(param))
+        to_local_if_dtensor(param).add_(update, alpha=-group["lr"] * group["correction"])
+
+    @staticmethod
+    def _balanced_update(gradient, buffer, group, shape, norm_groups, reduce_sum=_sum_across):
+        """Share the local update between eager and FX, with layout-specific norm reductions."""
         # Explicit allocation avoids same-dtype .to(copy=True) aliasing on NPU.
         # Reuse this workspace for Nesterov and balancing, preserving grad and EMA state.
         update = torch.empty_like(gradient, dtype=torch.float32).copy_(gradient)
@@ -168,21 +174,21 @@ class Sinkhorn(torch.optim.Optimizer):
             update.mul_(1 - beta).add_(buffer, alpha=beta)
         else:
             update.copy_(buffer)
-        row_groups, column_groups = self._norm_groups(param)
-        rows, columns = param.shape
+        row_groups, column_groups = norm_groups
+        rows, columns = shape
         eps = group["eps"]
-        row_norm = _distributed_norm(update, 1, column_groups)
-        mean_norm = _sum_across(row_norm.sum(), row_groups) / rows
+        row_norm = _distributed_norm(update, 1, column_groups, reduce_sum)
+        mean_norm = reduce_sum(row_norm.sum(), row_groups) / rows
         update.masked_fill_(row_norm <= group["tau"] * mean_norm, 0)
         # Masking changes only rows that remain zero, so the initial norms can be reused.
         update.div_(row_norm.add_(eps))
         for _ in range((group["steps"] - 1) // 2):
-            column_norm = _distributed_norm(update, 0, row_groups)
+            column_norm = _distributed_norm(update, 0, row_groups, reduce_sum)
             update.div_(column_norm.add_(eps))
-            row_norm = _distributed_norm(update, 1, column_groups)
+            row_norm = _distributed_norm(update, 1, column_groups, reduce_sum)
             update.div_(row_norm.add_(eps))
         update.mul_(math.sqrt(columns))
-        to_local_if_dtensor(param).add_(update, alpha=-group["lr"] * group["correction"])
+        return update
 
     @torch.no_grad()
     def step(self, closure: Optional[Callable[[], Any]] = None) -> Any:

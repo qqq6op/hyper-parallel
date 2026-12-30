@@ -27,6 +27,7 @@ from torch.utils._pytree import tree_flatten
 from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
 from hyper_parallel.core.optimizer.muon import Muon
+from hyper_parallel.core.optimizer.sinkhorn import Sinkhorn
 
 
 def _fake_like(param: torch.Tensor) -> torch.Tensor:
@@ -84,6 +85,12 @@ class OptimizerGroup:
                 index += 1
         return True
 
+    def _new_slot(self, param):
+        return torch.zeros_like(param)
+
+    def _slot_dtype(self, param):
+        return param.dtype
+
     def _bind_inputs(self, scalars: dict) -> list:
         states = []
         for param in self.state_params:
@@ -92,10 +99,10 @@ class OptimizerGroup:
                 continue
             state = self.optimizer.state[param]
             if not state:
-                state.update({key: torch.zeros_like(param) for key in self.state_keys})
+                state.update({key: self._new_slot(param) for key in self.state_keys})
             for key in self.state_keys:
                 slot = state[key]
-                if slot.shape != param.shape or slot.dtype != param.dtype or slot.device != param.device:
+                if slot.shape != param.shape or slot.dtype != self._slot_dtype(param) or slot.device != param.device:
                     raise ValueError(f"Optimizer state {key} does not match the local parameter shard")
             states.append({key: state[key] for key in self.state_keys})
         values, spec = tree_flatten((states, scalars))
@@ -306,6 +313,68 @@ class _MuonGroup(OptimizerGroup):
         return graph
 
 
+def _sum_shards(value, groups):
+    for group in groups:
+        if value.numel():
+            reduced = torch.ops._c10d_functional.all_reduce(value, "sum", group.group_name)
+            value = torch.ops._c10d_functional.wait_tensor(reduced)
+    return value
+
+
+class _SinkhornGroup(OptimizerGroup):
+    """Balance local matrices using the global shape and the partitioned norm axes."""
+
+    state_keys = ("momentum_buffer",)
+    output_keys = ("step",)
+    static_keys = ("momentum", "nesterov", "steps", "eps", "tau")
+
+    def _new_slot(self, param):
+        return Sinkhorn._new_momentum(param)
+
+    def _slot_dtype(self, param):
+        return torch.float32
+
+    def _scalars(self, group):
+        if isinstance(group["lr"], torch.Tensor):
+            raise ValueError("Joint Sinkhorn requires a Python learning rate")
+        Sinkhorn._validate_group(group)
+        return {"alpha": -group["lr"] * group["correction"],
+                "step": torch.tensor(group.get("step") or 0, device="cpu")}
+
+    def inputs(self) -> list:
+        """Feed local storage while retaining the layout on checkpointed momentum."""
+        return [to_local_if_dtensor(value) for value in super().inputs()]
+
+    @torch.no_grad()
+    def trace(self) -> fx.Graph:
+        """Trace only tensor computations and lift the scalar coefficient of each parameter write."""
+        group = self.optimizer.param_groups[self.index]
+        local = [to_local_if_dtensor(p) for p in self.params]
+        layouts = [(p.shape, Sinkhorn._norm_groups(p)) for p in self.params]
+
+        def update(params, grads, states, scalars):
+            for param, grad, state, (shape, groups) in zip(params, grads, states, layouts, strict=True):
+                delta = Sinkhorn._balanced_update(grad, state["momentum_buffer"], group, shape, groups, _sum_shards)
+                param.add_(delta)
+            return (scalars["step"] + 1,)
+
+        with FakeTensorMode():
+            params = [_fake_like(p) for p in local]
+            states = [{"momentum_buffer": torch.empty_like(p, dtype=torch.float32)} for p in params]
+            scalars = self._scalars(group)
+            _, self._external_spec = tree_flatten((states, scalars))
+            graph = make_fx(update)(params, [_fake_like(p) for p in local], states, scalars).graph
+        placeholders = [node for node in graph.nodes if node.op == "placeholder"]
+        pending = set(placeholders[:len(local)])
+        for node in graph.nodes:
+            if node.target == torch.ops.aten.add_.Tensor and node.args[0] in pending:
+                node.kwargs = {"alpha": placeholders[-2]}
+                pending.remove(node.args[0])
+        if pending:
+            raise RuntimeError("Sinkhorn trace did not preserve the dynamic learning-rate input")
+        return graph
+
+
 class _SGDGroup(OptimizerGroup):
     static_keys = ("lr", "weight_decay", "maximize", "momentum", "foreach", "fused", "differentiable")
 
@@ -319,7 +388,12 @@ class _SGDGroup(OptimizerGroup):
 
 def bind_groups(optimizer: torch.optim.Optimizer, gradients: dict) -> list[OptimizerGroup]:
     """Select the step adapter without exposing optimizer types to the graph merger."""
-    adapter = {AdamW: _AdamWGroup, Muon: _MuonGroup, torch.optim.SGD: _SGDGroup}.get(type(optimizer))
+    adapter = {
+        AdamW: _AdamWGroup,
+        Muon: _MuonGroup,
+        Sinkhorn: _SinkhornGroup,
+        torch.optim.SGD: _SGDGroup,
+    }.get(type(optimizer))
     if adapter is None:
         raise TypeError(f"Unsupported joint optimizer: {type(optimizer).__name__}")
     if optimizer._optimizer_step_pre_hooks or optimizer._optimizer_step_post_hooks:

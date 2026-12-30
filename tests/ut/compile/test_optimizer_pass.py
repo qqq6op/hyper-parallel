@@ -26,6 +26,7 @@ from hyper_parallel.compile.tracer.optimizer_tracer import bind_groups
 from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
+from hyper_parallel.core.optimizer.sinkhorn import Sinkhorn
 from hyper_parallel.core.utils.clip_grad import clip_grad_norm_
 
 
@@ -119,6 +120,37 @@ class TestOptimizerPass(unittest.TestCase):
             torch.testing.assert_close(leaf.state[model.weight]["momentum_buffer"],
                                        eager.optimizers_dict["muon"].state[reference.weight]["momentum_buffer"],
                                        rtol=0, atol=0)
+
+    def test_sinkhorn_groups(self) -> None:
+        """Replay distinct group policies and changing LR with FP32 momentum on BF16 matrices."""
+        def optimizer(model):
+            return Sinkhorn([
+                {"params": [model[0].weight]},
+                {"params": [model[1].weight], "nesterov": False, "steps": 3, "correction": 0.4},
+            ])
+
+        model = nn.Sequential(nn.Linear(3, 4, bias=False), nn.Linear(4, 2, bias=False)).bfloat16()
+        reference = copy.deepcopy(model)
+        joint, eager = optimizer(model), optimizer(reference)
+        compiler = GraphCompiler(model, _loss, PassConfig(fsdp_enabled=False), optimizer=joint,
+                                 device=torch.device("cpu"))
+        x = torch.arange(6, dtype=torch.bfloat16).view(2, 3)
+        compiler.compile(x=x)
+        self.assertFalse(joint.state)
+        for step, lr in enumerate((0.1, 0.025), 1):
+            for opt in (joint, eager):
+                opt.param_groups[0]["lr"] = lr
+            eager.zero_grad()
+            _loss(reference, x).backward()
+            eager.step()
+            compiler.train_step(x=x)
+            for group in joint.param_groups:
+                self.assertEqual(group["step"], step)
+            for param, ref in zip(model.parameters(), reference.parameters(), strict=True):
+                torch.testing.assert_close(param, ref, rtol=0, atol=0)
+                slot = joint.state[param]["momentum_buffer"]
+                self.assertEqual(slot.dtype, torch.float32)
+                torch.testing.assert_close(slot, eager.state[ref]["momentum_buffer"], rtol=0, atol=0)
 
     def test_state_rebinding(self) -> None:
         """Reuse moments across steps and pick up restored or replaced slots."""

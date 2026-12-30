@@ -27,6 +27,7 @@ from hyper_parallel.compile.tracer.optimizer_tracer import OptimizerGroup, bind_
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
+from hyper_parallel.core.optimizer.parameter_views import needs_parameter_layout
 from hyper_parallel.core.utils.clip_grad import _per_tensor_norms
 
 
@@ -113,7 +114,7 @@ class OptimizerPass:
                 raise ValueError("Call defer_parameter_binding() before constructing the FP32 main wrapper")
         else:
             leaves = optimizer.chained_optimizers if isinstance(optimizer, ChainedOptimizer) else [optimizer]
-            if fp32_main_params or any(getattr(leaf, "is_muon", False) for leaf in leaves):
+            if fp32_main_params or any(needs_parameter_layout(leaf) for leaf in leaves):
                 if not isinstance(optimizer, ChainedOptimizer):
                     optimizer = ChainedOptimizer(model, {"optimizer": optimizer})
                 if optimizer.parameter_views is None:

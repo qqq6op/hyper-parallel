@@ -101,6 +101,7 @@ from hyper_parallel.components.optim.mixed_precision_optimizer import (
     MixedPrecisionOptimizer,
 )
 from hyper_parallel.components.optim.quantized_parameters import prepare_quantized_parameters
+from hyper_parallel.core.optimizer.parameter_views import needs_parameter_layout
 from hyper_parallel.trainer.runtime import fsdp as fsdp_runtime
 from hyper_parallel.trainer.runtime import model_integration as model_integration_runtime
 from hyper_parallel.trainer.runtime.data_iterator import HyperIter
@@ -184,7 +185,7 @@ def _needs_optimizer_layouts(
     if persistent_quantized_weights:
         raise ValueError("Quantized weights require eager FSDP parameter management")
     return sharded or config.optimizer.fp32_main_params or any(
-        getattr(leaf, "is_muon", False) for leaf in optimizer.chained_optimizers
+        needs_parameter_layout(leaf) for leaf in optimizer.chained_optimizers
     )
 
 
