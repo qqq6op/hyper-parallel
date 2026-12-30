@@ -609,8 +609,8 @@ class GraphCompiler:
                     token_group = mesh.get_group().group_name
             elif self.pass_config.fsdp_enabled and self._fsdp_mesh is not None:
                 token_group = self._registered_group_name("fsdp")
-        if self._fp32_main_params:
-            self._optimizer_pass.bind_main_params(self.optimizer_parameter_layouts)
+        if self._optimizer_pass.needs_layouts:
+            self._optimizer_pass.bind_layouts(self.optimizer_parameter_layouts)
         self._optimizer_pass.apply(
             self._joint_graph, self.model, self.parameter_layouts if self._max_grad_norm else None,
             self._max_grad_norm, self._normalize_by_tokens, token_group, self._mixed_precision,

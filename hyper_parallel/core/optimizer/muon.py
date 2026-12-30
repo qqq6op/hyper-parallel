@@ -279,6 +279,8 @@ class Muon(BaseDistributedOptimizer):
 
     ADDITIONAL_CONFIG_KEYS = set(_MUON_ADVANCED_DEFAULTS)
 
+    _functional_collectives = False
+
     def __init__(
             self,
             params: Any,
@@ -980,7 +982,7 @@ class Muon(BaseDistributedOptimizer):
             buffer_cache=buffer_cache,
             keep_indices=my_indices,
             while_gathering=overlap_work,
-            owner_buffer_cache=owner_buffer_cache,
+            owner_buffer_cache=owner_buffer_cache, functional=self._functional_collectives,
         )
         return {p: full_input for p, full_input in zip(params, gathered_list)
                 if full_input is not None}, param_compute_coord

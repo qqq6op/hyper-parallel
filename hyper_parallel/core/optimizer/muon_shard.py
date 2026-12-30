@@ -405,6 +405,7 @@ def _pack_and_allgather(
         shard_size: int,
         buffer_cache: Optional[Dict],
         while_gathering: Optional[Callable[[], None]],
+        functional: bool = False,
 ) -> torch.Tensor:
     """Pack local shards into one buffer, all-gather, return gathered view.
 
@@ -433,6 +434,10 @@ def _pack_and_allgather(
     else:
         for destination, source in zip(destinations, sources):
             destination.copy_(source)
+
+    if functional:
+        gathered = torch.ops._c10d_functional.all_gather_into_tensor(pack_buffer, shard_size, shard_pg.group_name)
+        return torch.ops._c10d_functional.wait_tensor(gathered).view(shard_size, total_padded_numel)
 
     gathered_buffer = get_or_alloc_buffer(
         buffer_cache,
@@ -544,6 +549,7 @@ def fused_allgather_dtensor_params(
         *,
         while_gathering: Optional[Callable[[], None]] = None,
         owner_buffer_cache: Optional[Dict] = None,
+        functional: bool = False,
 ) -> List[Optional[torch.Tensor]]:
     """Fuse many parameter shards into one all-gather per shard axis."""
     if not shard_pgs or not local_tensors:
@@ -586,7 +592,7 @@ def fused_allgather_dtensor_params(
 
         gathered_view = _pack_and_allgather(
             gather_inputs, param_meta, total_padded_numel,
-            axis_idx, dtype, device, shard_pg, shard_size, buffer_cache, while_gathering,
+            axis_idx, dtype, device, shard_pg, shard_size, buffer_cache, while_gathering, functional,
         )
 
         new_tensors = _unpack_gathered_results(

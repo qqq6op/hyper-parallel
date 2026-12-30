@@ -140,6 +140,7 @@ def _write_packing_inputs(directory: Path) -> Path:
 
 def _build_config(
     directory: Path, cp_size: int = 1, *, vision: bool = False, joint_adamw: Optional[bool] = None,
+    joint_muon: bool = False,
 ) -> TrainerConfig:
     """Use the packaged recipe with a small workload for text and image training."""
     model_config = _write_model_assets(directory)
@@ -165,10 +166,18 @@ def _build_config(
         if cp_size == 2:
             config["accelerator"].update(tp_size=1, ep_size=1, sequence_parallel=False)
             config["fsdp_config"].update(dp_shard_size=1, edp_shard_size=1)
-    if joint_adamw is not None:
+    if joint_adamw is not None or joint_muon:
         config["training"].update(global_batch_size=4, enable_full_determinism=True)
-        config["compile"]["optimizer_in_graph"] = joint_adamw
+        config["compile"]["optimizer_in_graph"] = joint_muon or joint_adamw
         config["lr_scheduler"]["lr_decay_style"] = "linear"
+    if joint_muon:
+        config["model_init_dtype"] = "bfloat16"
+        config["model"]["torch_dtype"] = "bfloat16"
+        config["fsdp_config"]["mix_precision"] = dict(
+            param_dtype="bfloat16", reduce_dtype="float32", cast_forward_inputs=False,
+        )
+        config["optimizer"]["fp32_main_params"] = True
+    elif joint_adamw is not None:
         config["optimizer"] = {
             "_target_": "hyper_parallel.components.optim.builders.AdamW",
             "adamw_config": config["optimizer"]["adamw_config"],
@@ -271,6 +280,22 @@ def test_deepseek_v41_joint_adamw(tmp_path: Path) -> None:
     assert base.state.global_step == _TRAIN_STEPS
     for leaf in base.optimizer.chained_optimizers:
         assert leaf.state
+        assert all(group["step"] == _TRAIN_STEPS for group in leaf.param_groups)
+
+
+def test_deepseek_v41_joint_muon(tmp_path: Path) -> None:
+    """Exercise owner momentum and BF16 shard exchange with FP32 master weights."""
+    trainer = TextTrainer(_build_config(tmp_path, joint_muon=True))
+    trainer.base._callbacks.append(_TrainingObserver(trainer.base))  # pylint: disable=protected-access
+    trainer.train()
+    base = trainer.base
+    graph = base.graph_compiler.joint_graph.graph_module
+    targets = {node.target for node in graph.graph.nodes}
+    assert torch.ops._c10d_functional.broadcast.default in targets
+    assert torch.ops.aten._fused_adamw_.default in targets
+    assert base.state.global_step == _TRAIN_STEPS
+    assert base.optimizer.model_param_by_optimizer_param
+    for leaf in base.optimizer.chained_optimizers:
         assert all(group["step"] == _TRAIN_STEPS for group in leaf.param_groups)
 
 

@@ -25,6 +25,7 @@ from hyper_parallel.compile.mixed_precision import GraphMixedPrecision
 from hyper_parallel.compile.tracer.graph_tracer import JointGraph
 from hyper_parallel.compile.tracer.optimizer_tracer import OptimizerGroup, bind_groups
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
+from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.core.utils.clip_grad import _per_tensor_norms
 
@@ -100,19 +101,21 @@ class OptimizerPass:
         model: torch.nn.Module, fp32_main_params: bool,
     ) -> None:
         self._wrapper = None
-        self._masters = {}
-        if fp32_main_params:
-            if isinstance(optimizer, Float16OptimizerWithFloat16Params):
-                self._wrapper = optimizer
-                optimizer = optimizer.optimizer
-                if optimizer.parameter_views is None:
-                    raise ValueError("Call defer_parameter_binding() before constructing the FP32 main wrapper")
-            else:
+        self._masters = ()
+        if isinstance(optimizer, Float16OptimizerWithFloat16Params):
+            self._wrapper = optimizer
+            optimizer = optimizer.optimizer
+            if optimizer.parameter_views is None:
+                raise ValueError("Call defer_parameter_binding() before constructing the FP32 main wrapper")
+        else:
+            leaves = optimizer.chained_optimizers if isinstance(optimizer, ChainedOptimizer) else [optimizer]
+            if fp32_main_params or any(getattr(leaf, "is_muon", False) for leaf in leaves):
                 if not isinstance(optimizer, ChainedOptimizer):
                     optimizer = ChainedOptimizer(model, {"optimizer": optimizer})
                 if optimizer.parameter_views is None:
                     optimizer.defer_parameter_binding()
-                self._wrapper = Float16OptimizerWithFloat16Params(optimizer, model)
+                if fp32_main_params:
+                    self._wrapper = Float16OptimizerWithFloat16Params(optimizer, model)
         self.optimizer = optimizer
         self._leaves = self._optimizers()
         self._counts = tuple(len(leaf.param_groups) for leaf in self._leaves)
@@ -120,39 +123,57 @@ class OptimizerPass:
 
     def _optimizers(self) -> tuple:
         if isinstance(self.optimizer, ChainedOptimizer):
-            if self.optimizer.parameter_views is not None and self._wrapper is None:
-                raise ValueError("Joint training does not support optimizer parameter views")
             return tuple(self.optimizer.chained_optimizers)
         return (self.optimizer,)
 
-    def bind_main_params(self, layouts: dict | None) -> None:
-        """Reuse the eager wrapper's persistent master weights and checkpoint mappings."""
-        self._wrapper.bind_parameter_layouts(layouts)
-        self._masters = self._wrapper.model_param_by_optimizer_param
+    @property
+    def needs_layouts(self) -> bool:
+        """Whether a leaf needs final shard metadata before tracing."""
+        return isinstance(self.optimizer, ChainedOptimizer) and self.optimizer.parameter_views is not None
+
+    def bind_layouts(self, layouts: dict | None) -> None:
+        """Reuse eager layout binding, including Muon ownership and FP32 master weights."""
+        target = self._wrapper if self._wrapper is not None else self.optimizer
+        target.bind_parameter_layouts(layouts)
+        self._masters = tuple(
+            binding.optimizer for binding in self.optimizer.parameter_views.bindings if binding.owns_storage
+        )
 
     def _bind_updates(self, graph, parameters, gradients, grad_dtypes, first_op):
-        """Map physical shards to optimizer storage after clipping in accumulation precision."""
+        """Trim padding only after the global gradient norm has been computed."""
         with graph.inserting_before(first_op):
-            for index, (main, model) in enumerate(self._masters.items()):
+            for index, main in enumerate(self._masters):
                 parameters[main] = graph.placeholder(f"optimizer_main_{index}")
-                if model in gradients:
-                    gradients[main] = gradients.pop(model)
-                    grad_dtypes[main] = grad_dtypes[model]
-        for param, grad in gradients.items():
-            if grad_dtypes[param] != param.dtype:
-                gradients[param] = graph.call_method("to", (grad, param.dtype))
+        for binding in self.optimizer.parameter_views.bindings:
+            model, param = binding.model, binding.optimizer
+            if not binding.owns_storage:
+                parameters[param] = parameters[model]
+            if model not in gradients:
+                continue
+            grad = gradients.pop(model)
+            if binding.layout is not None and model.ndim and binding.local_shape[0] < model.shape[0]:
+                rows = (0, 0, binding.local_shape[0])
+                grad = graph.call_function(torch.ops.aten.slice.Tensor, (grad, *rows))
+                if not binding.owns_storage:
+                    parameters[param] = graph.call_function(torch.ops.aten.slice.Tensor, (parameters[model], *rows))
+            if grad_dtypes[model] != param.dtype:
+                grad = graph.call_method("to", (grad, param.dtype))
+            gradients[param] = grad
 
     def _write_back(self, graph, parameters):
-        """Clear FSDP padding and refresh model shards after every optimizer group finishes."""
+        """Restore storage padding and publish updated FP32 masters."""
         for binding in self.optimizer.parameter_views.bindings:
-            param = binding.optimizer
-            if param.ndim and binding.local_shape[0] < param.shape[0]:
-                padding = graph.call_function(
-                    torch.ops.aten.slice.Tensor, (parameters[param], 0, binding.local_shape[0], param.shape[0]),
-                )
+            model, param = binding.model, binding.optimizer
+            target = parameters[model]
+            if model.ndim and binding.local_shape[0] < model.shape[0]:
+                rows = binding.local_shape[0]
+                storage = parameters[param] if binding.owns_storage and binding.layout is None else target
+                padding = graph.call_function(torch.ops.aten.slice.Tensor, (storage, 0, rows, model.shape[0]))
                 graph.call_function(torch.ops.aten.zero_.default, (padding,))
+                if binding.layout is not None and binding.owns_storage:
+                    target = graph.call_function(torch.ops.aten.slice.Tensor, (target, 0, 0, rows))
             if binding.owns_storage:
-                graph.call_function(torch.ops.aten.copy_.default, (parameters[binding.model], parameters[param]))
+                graph.call_function(torch.ops.aten.copy_.default, (target, parameters[param]))
 
     def apply(
         self, joint_graph: JointGraph, model: torch.nn.Module, layouts: dict | None,
@@ -196,10 +217,10 @@ class OptimizerPass:
                 norm = _clip_gradients(
                     graph, gradients, layouts, max_grad_norm, next(model.parameters()).device, grad_dtypes,
                 )
-            if self._wrapper is not None:
+            if self.needs_layouts:
                 self._bind_updates(graph, parameters, gradients, grad_dtypes, first_op)
             results = self.append(module, parameters, gradients)
-            if self._wrapper is not None:
+            if self.needs_layouts:
                 self._write_back(graph, parameters)
         output.args = ((loss, divisor, norm, *results, *values[count:]),)
         graph.lint()
@@ -227,11 +248,12 @@ class OptimizerPass:
         """Bind current optimizer state after checkpoint restoration."""
         if self._optimizers() != self._leaves or tuple(len(leaf.param_groups) for leaf in self._leaves) != self._counts:
             raise ValueError("Optimizer composition changed after tracing")
-        if self._wrapper is not None:
+        if self.needs_layouts:
             for binding in self.optimizer.parameter_views.bindings:
                 if binding.model.data_ptr() != binding.storage_ptr:
-                    raise RuntimeError("Model storage changed after FP32 main parameter binding")
-        return [*self._masters, *(value for group in self._groups for value in group.inputs())]
+                    raise RuntimeError("Model storage changed after optimizer parameter binding")
+        masters = [to_local_if_dtensor(param) for param in self._masters]
+        return [*masters, *(value for group in self._groups for value in group.inputs())]
 
     def commit(self, outputs: list) -> None:
         """Route scalar outputs back to the groups that produced them."""

@@ -547,15 +547,17 @@ for batch in dataloader:
     optimizer.zero_grad()
 ```
 
-### Trainer with AdamW in the joint graph
+### Trainer with AdamW or Muon in the joint graph
 
 Set `compile.optimizer_in_graph` to run forward, backward, token normalization,
-global gradient clipping and the AdamW update in one FX graph. The default is
+global gradient clipping and optimizer updates in one FX graph. The default is
 `false`. The Trainer advances the learning-rate scheduler once after each update.
 
 For the eight-rank DeepSeek V4.1 demo, keep TP2, EP2, FSDP4 and the existing
 packing and dynamic-shape settings. Merge the following training and compile
-fields into the recipe and replace the entire Muon optimizer section.
+fields into `examples/dsv41_graph/train_demo_graph_muon.yaml`. Keep its Muon
+optimizer section for Muon plus AdamW, or replace that section with the
+`optimizer` block below for AdamW alone.
 
 ```yaml
 training:
@@ -573,6 +575,18 @@ optimizer:
     adamw_lr: 0.0001
     adamw_weight_decay: 0.0
 ```
+
+For mixed-precision Muon, keep the recipe's BF16 model settings. Set
+`optimizer.fp32_main_params: true` and set `fsdp_config.mix_precision` to
+`{param_dtype: bfloat16, reduce_dtype: float32, cast_forward_inputs: false}`.
+The compiler binds local optimizer views after FSDP sharding. Only assigned
+owners store momentum. The graph uses the serial Muon schedule, including
+shard all-gathers, Newton–Schulz iterations and broadcasts with explicit waits.
+The eager communication overlap setting does not schedule overlap in FX.
+
+Use standard Muon momentum and parameter updates, a Python scalar learning
+rate and a gradient for each Muon matrix. Custom momentum and post-update
+callbacks and `apply_lr_in_update=True` are unsupported.
 
 Use one microbatch per step and immediate FSDP gradient reduction. TP ranks
 share a sample, so this example counts four samples per step. PP, deferred

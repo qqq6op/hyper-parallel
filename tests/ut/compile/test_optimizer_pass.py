@@ -24,6 +24,7 @@ from torch import nn
 from hyper_parallel.compile import GraphCompiler, PassConfig
 from hyper_parallel.compile.tracer.optimizer_tracer import bind_groups
 from hyper_parallel.core.optimizer.adamw import AdamW
+from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.core.utils.clip_grad import clip_grad_norm_
 
@@ -71,6 +72,36 @@ class TestOptimizerPass(unittest.TestCase):
                 torch.testing.assert_close(param, ref, rtol=0, atol=0)
             for key, value in eager.optimizers_dict["adamw"].state[reference.weight].items():
                 torch.testing.assert_close(adam.state[model.weight][key], value, rtol=0, atol=0)
+
+    def test_muon_schedule(self) -> None:
+        """Replay a mixed chain with changing Muon learning rates and persistent momentum."""
+        model = nn.Linear(4, 3)
+        reference = copy.deepcopy(model)
+
+        def chain(module):
+            return ChainedOptimizer(module, {
+                "muon": Muon([module.weight], lr=0.01, weight_decay=0.1),
+                "adamw": AdamW([module.bias], lr=0.01),
+            })
+
+        joint, eager = chain(model), chain(reference)
+        compiler = GraphCompiler(model, _loss, PassConfig(fsdp_enabled=False), optimizer=joint,
+                                 device=torch.device("cpu"))
+        x = torch.arange(8, dtype=torch.float32).view(2, 4)
+        for step, lr in enumerate((0.01, 0.003), 1):
+            for opt in (joint, eager):
+                opt.optimizers_dict["muon"].param_groups[0]["lr"] = lr
+            eager.zero_grad()
+            _loss(reference, x).backward()
+            eager.step()
+            compiler.train_step(x=x)
+            leaf = joint.optimizers_dict["muon"]
+            self.assertEqual(leaf.param_groups[0]["step"], step)
+            torch.testing.assert_close(model.weight, reference.weight, rtol=0, atol=0)
+            torch.testing.assert_close(model.bias, reference.bias, rtol=0, atol=0)
+            torch.testing.assert_close(leaf.state[model.weight]["momentum_buffer"],
+                                       eager.optimizers_dict["muon"].state[reference.weight]["momentum_buffer"],
+                                       rtol=0, atol=0)
 
     def test_state_rebinding(self) -> None:
         """Reuse moments across steps and pick up restored or replaced slots."""
