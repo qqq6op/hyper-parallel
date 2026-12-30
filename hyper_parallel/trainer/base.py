@@ -892,8 +892,8 @@ class BaseTrainer(Stateful, ABC):
         self._optimizer_in_graph = getattr(self.config.compile, "optimizer_in_graph", False)
         update_options = {}
         if self._optimizer_in_graph:
-            if self.num_micro_batches != 1 or self.config.accelerator.pp_size != 1:
-                raise ValueError("compile.optimizer_in_graph requires one microbatch and no pipeline parallelism")
+            if self.num_micro_batches != 1 and self.config.accelerator.pp_size == 1:
+                raise ValueError("compile.optimizer_in_graph requires one microbatch outside graph PP")
             if self.config.optimizer.swap.enabled or self.model_integration.runtime_enabled:
                 raise ValueError("compile.optimizer_in_graph does not support optimizer swap or integration monitoring")
             update_options = dict(
@@ -917,7 +917,7 @@ class BaseTrainer(Stateful, ABC):
         # pre-compile optimizer before any update or checkpoint save so its
         # parameter groups only name parameters the pruned model still owns.
         optimizer = getattr(self, "optimizer", None)
-        if self.graph_compiler.pass_config.pp_enabled and optimizer is not None:
+        if self.graph_compiler.pass_config.pp_enabled and optimizer is not None and not self._optimizer_in_graph:
             optimizers = optimizer if isinstance(optimizer, (list, tuple)) else [optimizer]
             self.graph_compiler.add_post_compile_hook(
                 lambda: self.graph_compiler.prune_optimizer_parameters(optimizers)
@@ -1414,9 +1414,12 @@ class BaseTrainer(Stateful, ABC):
                     "labels": labels,
                     "current_token_counts": self.current_token_counts,
                 })
-            loss, loss_dict, rows = self.graph_compiler.forward_backward_micro_batches(
-                prepared
-            )
+            if self._optimizer_in_graph:
+                loss, loss_dict, rows = self.graph_compiler.train_step_micro_batches(
+                    prepared, local_token_count=self._local_loss_tokens,
+                )
+            else:
+                loss, loss_dict, rows = self.graph_compiler.forward_backward_micro_batches(prepared)
             for row in rows:
                 self.on_micro_step_end(row)
         prefetch = getattr(self.train_dataloader, "prefetch", None)
@@ -1544,7 +1547,8 @@ class BaseTrainer(Stateful, ABC):
         if self._optimizer_in_graph:
             denominator = self.graph_compiler.last_gradient_divisor.item()
             for name in self.loss_names:
-                loss_dict[name] /= denominator
+                if name in loss_dict or not self.graph_pipeline_enabled:
+                    loss_dict[name] /= denominator
             norm = self.graph_compiler.last_grad_norm
             return loss / denominator, norm if norm is not None else 0.0
         if self._optimizer_needs_layouts:
@@ -1681,7 +1685,7 @@ class BaseTrainer(Stateful, ABC):
         # token num for fixed_ce_loss in postforward
         self.begin_loss_step()
         num_micro_steps = len(micro_batches)
-        if self._optimizer_in_graph and num_micro_steps != 1:
+        if self._optimizer_in_graph and not self.graph_pipeline_enabled and num_micro_steps != 1:
             raise ValueError("compile.optimizer_in_graph requires a single microbatch")
         if getattr(self.model, "_hp_pipeline_partition", None) is not None or self.graph_pipeline_enabled:
             batches = ((batch, {name: batch[name] for name in ("labels", "shift_labels", "loss_mask")

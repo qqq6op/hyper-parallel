@@ -85,7 +85,18 @@ class _ParityProbe(Callback):
             grad_norm: Gradient norm reported for this step.
             **kwargs: Additional hook context.
         """
-        del state, loss_dict, grad_norm, kwargs
+        del loss_dict, kwargs
+        if self.mode in ("ddp", "hsdp"):
+            path = os.path.join(self.parity_dir, f"{self.mode}_{dist.get_rank()}_{state.global_step}.pt")
+            result = (_local_state(self.trainer.model), loss, grad_norm)
+            if self.trainer.config.compile.optimizer_in_graph:
+                compiler = self.trainer.graph_compiler
+                assert compiler.pass_config.dp_mode == self.mode
+                assert not compiler.joint_graph.graph_module.meta.get("deferred_replica_gradients")
+                reference = torch.load(path, map_location="cpu", weights_only=True)
+                torch.testing.assert_close(result, reference, atol=0, rtol=0)
+            else:
+                torch.save(result, path)
         value = float(loss)
         assert math.isfinite(value), f"non-finite loss: {value}"
         self.losses.append(value)
@@ -135,13 +146,16 @@ class _ParityProbe(Callback):
 
 def test_capture_and_compare() -> None:
     """Run one parity mode selected by ``HP_PARITY_MODE`` / ``HP_PARITY_DIR``."""
-    mode = os.environ["HP_PARITY_MODE"]
+    phase = os.environ["HP_PARITY_MODE"]
+    mode = phase.removeprefix("joint_")
     parity_dir = os.environ["HP_PARITY_DIR"]
     if mode not in _MODE_SHARD:
         raise ValueError(f"unknown parity mode {mode!r}")
-    trainer = TextTrainer(
-        _build_trainer_config(dp_shard_size=_MODE_SHARD[mode], steps=_STEPS)
-    )
+    config = _build_trainer_config(dp_shard_size=_MODE_SHARD[mode], steps=_STEPS)
+    config.training.enable_full_determinism = True
+    config.training.max_grad_norm = 0.1
+    config.compile.optimizer_in_graph = phase.startswith("joint_")
+    trainer = TextTrainer(config)
     probe = _ParityProbe(trainer.base, mode, parity_dir)
     trainer.base._callbacks.append(probe)  # pylint: disable=protected-access
     trainer.train()

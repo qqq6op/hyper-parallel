@@ -124,7 +124,8 @@ class CompileConfig:
     """Decoder-layer and joint-graph compile options exposed by the Trainer.
 
     ``optimizer_in_graph`` adds normalization, clipping and the optimizer update
-    to a single-microbatch joint graph. The Trainer still owns the LR schedule.
+    to the joint graph once per microbatch or complete pipeline schedule.
+    The Trainer still owns the LR schedule.
     In joint-graph mode, ``dynamic`` enables symbolic tracing. Only dimensions
     marked with ``torch._dynamo.mark_dynamic`` can vary between batches.
     ``fsdp_allgather_prefetch`` and ``fsdp_overlap_grad_reduce`` independently

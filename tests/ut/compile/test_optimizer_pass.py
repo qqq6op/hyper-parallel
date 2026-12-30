@@ -43,6 +43,23 @@ def _loss(model, x):
 class TestOptimizerPass(unittest.TestCase):
     """Exercise the same merger with and without optimizer state."""
 
+    def test_replica_reduction(self) -> None:
+        """Standalone joint graphs count tokens on each DP axis and reject delayed updates."""
+        for mode, groups in (("ddp", ("replica",)), ("hsdp", ("shard", "replica"))):
+            with self.subTest(mode=mode):
+                model = nn.Linear(3, 2)
+                compiler = GraphCompiler(
+                    model, _loss, PassConfig(fsdp_enabled=True, dp_mode=mode, dp_replicate_degree=2),
+                    optimizer=_chain(model), device=torch.device("cpu"), normalize_by_tokens=True,
+                )
+                compiler._fsdp_mesh = object()
+                compiler._mesh_group_names.update(fsdp="shard", dp_replicate="replica")
+                compiler.set_requires_replica_sync(True)
+                self.assertFalse(compiler._should_defer_replica_all_reduce())
+                self.assertEqual(compiler._token_reduction_groups(), groups)
+                with self.assertRaisesRegex(ValueError, "immediate replica synchronization"):
+                    compiler.set_requires_replica_sync(False)
+
     def test_mixed_updates(self):
         """Trace without mutating live state, then share one clip across heterogeneous leaves."""
         model = nn.Linear(3, 2)

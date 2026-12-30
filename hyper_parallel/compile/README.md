@@ -588,12 +588,30 @@ Use standard Muon momentum and parameter updates, a Python scalar learning
 rate and a gradient for each Muon matrix. Custom momentum and post-update
 callbacks and `apply_lr_in_update=True` are unsupported.
 
-Use one microbatch per step and immediate FSDP gradient reduction. TP ranks
-share a sample, so this example counts four samples per step. PP, deferred
-replica reduction, optimizer swapping, integration monitoring, Inductor and
-ACLGraph are unsupported in this mode. Set `max_grad_norm` to zero to skip
-clipping. Direct compiler users call `train_step(local_token_count=..., **inputs)`
-with token normalization enabled and omit the outer optimizer step.
+DDP and HSDP reduce replica gradients inside the graph before normalization
+and clipping. HSDP first reduces and scatters gradients across shards. With
+the standalone compiler, token counts cover both shard and replica groups.
+The default DP gradient reduction still averages gradients. For a global
+per-token mean with plain DDP or HSDP, multiply the local summed loss by
+the DP size before backward, as the Trainer does. Pass the unscaled local
+token count to the compiler.
+
+Without PP, use one microbatch per step. TP and CP ranks share a sample.
+The example above counts four samples per step. With CP, count valid tokens
+on the local sequence slice. The graph sums these counts across the DP and CP
+ranks and synchronizes replica gradients before the update.
+
+With PP, set `compile.dynamic: false` and use a fixed number of static-shaped
+microbatches with sum gradient reduction. Each stage's FX graph runs the
+pipeline schedule, then updates only that stage's parameters once. Clipping
+sums squared stage norms across the pipeline before scaling gradients.
+
+Direct compiler users call `train_step(local_token_count=..., **inputs)` or
+`train_step_micro_batches(micro_batches, local_token_count=...)` for PP.
+With token normalization enabled, pass the local valid-token total for the
+entire step. Omit the outer optimizer step. Set `max_grad_norm` to zero to
+skip clipping. Deferred replica reduction, optimizer swapping, integration
+monitoring, Inductor and ACLGraph are unsupported in this mode.
 
 ## Dynamic input shapes
 

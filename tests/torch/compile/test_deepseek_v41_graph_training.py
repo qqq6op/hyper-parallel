@@ -78,3 +78,4 @@ def test_deepseek_v41_cp_training() -> None:
     """Check that both unsharded CP replicas stay synchronized after each update."""
     worker = Path(__file__).with_name("_test_deepseek_v41_graph_training.py")
     torchrun_case(file_name=str(worker), case_name="test_deepseek_v41_graph_training[2]", num_proc=2)
+    torchrun_case(file_name=str(worker), case_name="test_deepseek_v41_joint_cp", num_proc=2)

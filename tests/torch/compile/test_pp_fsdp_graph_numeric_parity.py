@@ -33,7 +33,7 @@ from tests.common.distributed_launcher import torchrun_case
 from tests.common.mark_utils import arg_mark
 
 _WORKER = str(Path(__file__).with_name("_test_pp_fsdp_graph_numeric_parity.py"))
-_MODES = ("ddp", "fsdp")
+_MODES = ("ddp", "fsdp", "joint")
 
 
 @arg_mark(
@@ -50,7 +50,8 @@ def test_pp_fsdp_graph_numeric_parity() -> None:
         phase (``dp_shard_size=1``) publishes the per-stage full parameters after
         an optimizer step; the fsdp phase (``dp_shard_size=2``) gathers its shards
         and must match those parameters. Both runs use the same seed, data lanes
-        and micro-batch schedule, so only the DP reduction strategy differs.
+        and micro-batch schedule. The final run also checks each joint update
+        against the corresponding FSDP stage with the optimizer outside FX.
     Expectation: Worker exits with status 0 on every rank.
     """
     saved = {key: os.environ.get(key) for key in ("HP_PP_PARITY_MODE", "HP_PP_PARITY_DIR")}

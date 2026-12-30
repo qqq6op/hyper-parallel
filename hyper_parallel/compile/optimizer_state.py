@@ -123,6 +123,8 @@ def _removed_optimizer_param_ids(optimizers: Any, removed_model_ids: set[int]) -
         children = getattr(obj, "chained_optimizers", None)
         if children:
             stack.extend(children)
+            # ChainedOptimizer.optimizer is only defined for a single leaf.
+            continue
         inner = getattr(obj, "optimizer", None)
         if inner is not None and inner is not obj:
             stack.append(inner)

@@ -269,6 +269,17 @@ def test_deepseek_v41_graph_training(tmp_path: Path, cp_size: int) -> None:
     )
 
 
+def test_deepseek_v41_joint_cp(tmp_path: Path) -> None:
+    """All CP replicas must apply the same update after in-graph gradient synchronization."""
+    config = _build_config(tmp_path, cp_size=2)
+    config.compile.optimizer_in_graph = True
+    trainer = TextTrainer(config)
+    trainer.base._callbacks.append(_TrainingObserver(trainer.base))  # pylint: disable=protected-access
+    trainer.train()
+    assert trainer.base.state.global_step == _TRAIN_STEPS
+    assert trainer.base.graph_compiler.last_gradient_divisor.item() > 0
+
+
 def test_deepseek_v41_joint_adamw(tmp_path: Path) -> None:
     """Run packed TP2/EP2/FSDP4 updates through the Trainer and guard against a second step."""
     trainer = TextTrainer(_build_config(tmp_path, joint_adamw=True))

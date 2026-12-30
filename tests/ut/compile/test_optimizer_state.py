@@ -34,6 +34,7 @@ from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO
 from hyper_parallel.core.dtensor.placement_types import Shard, StridedShard
 from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP
+from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.core.utils.communication import EXISTING_COMM_GROUPS
 
 
@@ -279,7 +280,7 @@ class TestPruneStaleOptimizerParameters(unittest.TestCase):
         compiler = _StubCompiler(model, {}, {})
         first = torch.optim.AdamW([model.a.weight, model.b.weight], lr=0.1)
         second = torch.optim.AdamW([model.c.weight, model.d.weight], lr=0.1)
-        chained = type("Chained", (), {"chained_optimizers": [first, second]})()
+        chained = ChainedOptimizer(model, {"first": first, "second": second})
         model.b = None
         model.d = None
 

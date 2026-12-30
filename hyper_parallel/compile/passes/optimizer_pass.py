@@ -35,7 +35,7 @@ def _sum_across(graph: fx.Graph, value: fx.Node, group: str) -> fx.Node:
     return graph.call_function(_c10d_functional.wait_tensor, (reduced,))
 
 
-def _clip_gradients(graph, gradients, layouts, max_norm, device, grad_dtypes):
+def _clip_gradients(graph, gradients, layouts, max_norm, device, grad_dtypes, pp_group=None):
     """Match clip_grad_norm_ bucket order, reducing only over physical shard axes."""
     buckets = {}
     for param, grad in gradients.items():
@@ -61,6 +61,10 @@ def _clip_gradients(graph, gradients, layouts, max_norm, device, grad_dtypes):
             square = _sum_across(graph, square, group.group_name)
         total = graph.call_function(operator.add, (total, square))
     norm = graph.call_function(operator.pow, (total, 0.5))
+    if pp_group is not None:
+        # Match clip_grad_norm_ rounding: reduce the squared stage norms after shard reductions.
+        square = graph.call_function(operator.pow, (norm, 2.0))
+        norm = graph.call_function(operator.pow, (_sum_across(graph, square, pp_group.group_name), 0.5))
     denominator = graph.call_function(operator.add, (norm, 1e-6))
     ratio = graph.call_function(operator.truediv, (max_norm, denominator))
     coefficient = graph.call_function(torch.clamp, (ratio,), {"max": 1.0})
@@ -177,22 +181,33 @@ class OptimizerPass:
 
     def apply(
         self, joint_graph: JointGraph, model: torch.nn.Module, layouts: dict | None,
-        max_grad_norm: float, normalize_by_tokens: bool, token_group: str | None,
+        max_grad_norm: float, normalize_by_tokens: bool, token_groups: tuple[str, ...],
         precision: GraphMixedPrecision | None,
     ) -> None:
         """Normalize final gradients, optionally clip and append one update after all reductions."""
         module = joint_graph.graph_module
         graph = module.graph
         output = next(node for node in graph.nodes if node.op == "output")
-        loss, *values = output.args[0]
-        count = len(joint_graph.param_names)
-        if len(values) != count + len(getattr(module, "loss_dict_keys", ())):
+        # PpPass slices state_fqns in place but keeps the original trace's parameter names.
+        stage_state = set(joint_graph.state_fqns)
+        names = [name for name in joint_graph.param_names if name in stage_state]
+        count = len(names)
+        expected = count + len(getattr(module, "loss_dict_keys", ()))
+        schedule = getattr(module, "pp_schedule", None)
+        if schedule is not None:
+            # The schedule returns one tuple after accumulating all stage microbatches.
+            with graph.inserting_before(output):
+                loss, *values = [graph.call_function(operator.getitem, (output.args[0], i))
+                                 for i in range(expected + 1)]
+        else:
+            loss, *values = output.args[0]
+        if len(values) != expected:
             raise ValueError("Unexpected gradient outputs for joint training")
         placeholders = [node for node in graph.nodes if node.op == "placeholder"]
         state = dict(zip(joint_graph.state_fqns, placeholders[:len(joint_graph.state_fqns)], strict=True))
         named = dict(model.named_parameters())
         parameters = {p: state[name] for name, p in named.items()}
-        gradients = {named[name]: grad for name, grad in zip(joint_graph.param_names, values[:count], strict=True)
+        gradients = {named[name]: grad for name, grad in zip(names, values[:count], strict=True)
                      if name not in joint_graph.unused_params}
         grad_dtypes = {p: p.dtype for p in gradients}
         if precision is not None and precision.policy.apply_grad_on_fp32_main_grad:
@@ -205,7 +220,7 @@ class OptimizerPass:
         with graph.inserting_before(first_op):
             divisor = graph.placeholder("optimizer_gradient_divisor")
         with graph.inserting_before(output):
-            if token_group is not None:
+            for token_group in token_groups:
                 divisor = _sum_across(graph, divisor, token_group)
             if normalize_by_tokens:
                 divisor = graph.call_function(torch.clamp_min, (divisor, 1))
@@ -216,6 +231,7 @@ class OptimizerPass:
             if max_grad_norm:
                 norm = _clip_gradients(
                     graph, gradients, layouts, max_grad_norm, next(model.parameters()).device, grad_dtypes,
+                    schedule.pp_group if schedule is not None else None,
                 )
             if self.needs_layouts:
                 self._bind_updates(graph, parameters, gradients, grad_dtypes, first_op)

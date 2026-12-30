@@ -39,7 +39,7 @@ from tests.common.mark_utils import arg_mark
 _WORKER = str(Path(__file__).with_name("_test_pp1_graph_numeric_parity.py"))
 # Order matters: FSDP compares against the DDP reference written by the DDP run,
 # so DDP must run first in the shared directory.
-_MODES = ("ddp", "hsdp", "fsdp")
+_MODES = ("ddp", "hsdp", "fsdp", "joint_ddp", "joint_hsdp")
 
 
 @arg_mark(
@@ -57,7 +57,8 @@ def test_pp1_graph_numeric_parity() -> None:
         distinct data makes missing gradient reduction observable. DDP asserts
         all ranks agree on full params and publishes the reference; HSDP asserts
         the replicate copies of a shard agree; FSDP reconstructs full params from
-        its shards and matches the DDP reference.
+        its shards and matches the DDP reference. Joint DDP and HSDP compare
+        each update, loss and gradient norm with their graph-external optimizer.
     Expectation: Worker exits with status 0 on every rank.
     """
     saved = {key: os.environ.get(key) for key in ("HP_PARITY_MODE", "HP_PARITY_DIR")}

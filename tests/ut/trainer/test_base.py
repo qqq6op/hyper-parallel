@@ -564,6 +564,7 @@ class TestGraphPipelineRouting(unittest.TestCase):
         )
         trainer = SimpleNamespace(
             graph_compiler=compiler,
+            _optimizer_in_graph=False,
             state=SimpleNamespace(),
             step_token_counts={},
             train_dataloader=SimpleNamespace(prefetch=MagicMock()),

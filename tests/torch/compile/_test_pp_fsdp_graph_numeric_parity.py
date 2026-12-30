@@ -38,7 +38,7 @@ from hyper_parallel.trainer.text_trainer import TextTrainer
 
 _STEPS = 2
 _PP_SIZE = 2
-_MODE_SHARD = {"ddp": 1, "fsdp": 2}
+_MODE_SHARD = {"ddp": 1, "fsdp": 2, "joint": 2}
 _DDP_STAGE = "ddp_stage_{}.pt"
 
 
@@ -50,6 +50,20 @@ class _ParityProbe(Callback):
         super().__init__(trainer)
         self.mode = mode
         self.parity_dir = parity_dir
+
+    def on_step_end(self, state: TrainerState, loss: float, grad_norm: float, **kwargs: Any) -> None:
+        """Match the stage-local FSDP reference after each complete schedule."""
+        if self.mode == "ddp":
+            return
+        path = os.path.join(self.parity_dir, f"fsdp_{dist.get_rank()}_{state.global_step}.pt")
+        result = (_local_state(self.trainer.model), loss, grad_norm)
+        if self.mode == "fsdp":
+            torch.save(result, path)
+            return
+        assert self.trainer.num_micro_batches > 1
+        for leaf in self.trainer.optimizer.chained_optimizers:
+            assert all(group["step"] == state.global_step for group in leaf.param_groups)
+        torch.testing.assert_close(result, torch.load(path, map_location="cpu", weights_only=True), atol=0, rtol=0)
 
     def on_train_end(self, state: TrainerState, **kwargs: Any) -> None:
         """Run the mode-specific update-parity check while groups are alive.
@@ -99,11 +113,11 @@ def test_capture_and_compare() -> None:
     parity_dir = os.environ["HP_PP_PARITY_DIR"]
     if mode not in _MODE_SHARD:
         raise ValueError(f"unknown parity mode {mode!r}")
-    trainer = TextTrainer(
-        _build_trainer_config(
-            dp_shard_size=_MODE_SHARD[mode], steps=_STEPS, pp_size=_PP_SIZE
-        )
-    )
+    config = _build_trainer_config(dp_shard_size=_MODE_SHARD[mode], steps=_STEPS, pp_size=_PP_SIZE)
+    config.compile.optimizer_in_graph = mode == "joint"
+    config.training.enable_full_determinism = True
+    config.training.max_grad_norm = 0.1
+    trainer = TextTrainer(config)
     probe = _ParityProbe(trainer.base, mode, parity_dir)
     trainer.base._callbacks.append(probe)  # pylint: disable=protected-access
     trainer.train()

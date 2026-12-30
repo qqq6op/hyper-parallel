@@ -148,12 +148,12 @@ class GraphCompiler:
             dynamic: Enable symbolic tracing of marked dimensions. Defaults to trainer_config.compile.dynamic.
             source_shard_info: Source placements and meshes returned by apply_sharding_plan,
                 before FSDP cuts the localized parameters.
-            optimizer: Optional optimizer for a single-microbatch joint train_step.
+            optimizer: Optional optimizer for one microbatch or one complete PP schedule.
                 For FP32 master weights use a deferred Float16OptimizerWithFloat16Params
                 or set trainer_config.optimizer.fp32_main_params before compiling.
             gradient_divisor: Default divisor, overridable per train_step.
             max_grad_norm: Global L2 clipping threshold. Zero disables clipping.
-            normalize_by_tokens: Sum local valid-token counts over FSDP in the graph.
+            normalize_by_tokens: Sum valid-token counts across data and context ranks.
                 The loss must be a local sum scaled by DP size to compensate FSDP averaging.
         """
         if (getattr(mesh_context, "vp_size", 1) > 1
@@ -469,9 +469,8 @@ class GraphCompiler:
         # Module I/O casts can still apply with the existing communication schedule.
         if not mixed_precision.has_param_or_grad_casts:
             return mixed_precision
-        # FSDP/HSDP replica axes are supported (replica mixed precision); only CP
-        # still needs a different sync schedule.
-        if mesh.cp_size > 1:
+        # Joint updates consume fully reduced gradients directly, before any host writeback.
+        if mesh.cp_size > 1 and self._optimizer_pass is None:
             raise ValueError("Graph FSDP mixed precision requires CP=1")
         if not config.requires_grad_sync or config.replicate_params:
             raise ValueError(
@@ -567,10 +566,8 @@ class GraphCompiler:
         self._mixed_precision = self._build_mixed_precision()
         if self._optimizer_pass is not None:
             config = self.pass_config
-            if (config.pp_enabled
-                    or config.inductor_mode != "off" or config.aclgraph_mode != "off"
-                    or self._should_defer_replica_all_reduce() or config.dp_mode != "fsdp"):
-                raise ValueError("Joint optimization requires plain FX with immediate FSDP reduction and no PP")
+            if config.inductor_mode != "off" or config.aclgraph_mode != "off":
+                raise ValueError("Joint optimization requires plain FX")
         joint_graph = trace_model_graph(
             self.model, self.train_fn, inputs, **self._trace_kwargs()
         )
@@ -598,22 +595,30 @@ class GraphCompiler:
             hooks.insert(0, self._append_optimizer)
         self._run_post_compile_hooks([self._init_replica_gradients, *hooks])
 
+    def _token_reduction_groups(self) -> tuple[str, ...]:
+        """Count each sample once, independent of TP replicas and expert ownership."""
+        if not self._normalize_by_tokens:
+            return ()
+        if self._mesh_context is not None:
+            mesh = self._mesh_context.dp_cp_mesh
+            return (mesh.get_group().group_name,) if mesh is not None and mesh.size() > 1 else ()
+        if not self.pass_config.fsdp_enabled or self._fsdp_mesh is None:
+            return ()
+        # Standalone meshes register shard and replica groups separately.
+        mode = normalize_dp_mode(self.pass_config.dp_mode)
+        axes = {"fsdp": ("fsdp",), "ddp": ("dp_replicate",), "hsdp": ("fsdp", "dp_replicate")}
+        return tuple(self._registered_group_name(axis) for axis in axes[mode])
+
     def _append_optimizer(self) -> None:
         """Bind master weights only after FSDP has finalized the local parameter shards."""
-        token_group = None
-        if self._normalize_by_tokens:
-            # Count each sample once, independent of TP replicas and expert ownership.
-            if self._mesh_context is not None:
-                mesh = self._mesh_context.dp_cp_mesh
-                if mesh is not None and mesh.size() > 1:
-                    token_group = mesh.get_group().group_name
-            elif self.pass_config.fsdp_enabled and self._fsdp_mesh is not None:
-                token_group = self._registered_group_name("fsdp")
+        if self.pass_config.pp_enabled:
+            # Partitioning removes foreign layers. Prune before creating any state or master views.
+            self.prune_optimizer_parameters(self._optimizer_pass.optimizer)
         if self._optimizer_pass.needs_layouts:
             self._optimizer_pass.bind_layouts(self.optimizer_parameter_layouts)
         self._optimizer_pass.apply(
             self._joint_graph, self.model, self.parameter_layouts if self._max_grad_norm else None,
-            self._max_grad_norm, self._normalize_by_tokens, token_group, self._mixed_precision,
+            self._max_grad_norm, self._normalize_by_tokens, self._token_reduction_groups(), self._mixed_precision,
         )
 
     def _run_post_compile_hooks(self, hooks: List[Callable[[], None]]) -> None:
@@ -722,13 +727,17 @@ class GraphCompiler:
             new_step: Whether to discard partial gradients from a previous step.
 
         Raises:
-            ValueError: If PP is asked to defer stage-local replica synchronization.
+            ValueError: If PP or joint optimization is asked to defer replica synchronization.
             RuntimeError: If a policy is requested after compiling a non-PP inline-only graph.
         """
         if self.pass_config.pp_enabled:
             # PP prunes foreign parameters after FSDP records global gradient indices.
             if required is False:
                 raise ValueError("Graph PP does not support deferred replica synchronization")
+            return
+        if self._optimizer_pass is not None:
+            if required is False:
+                raise ValueError("Joint optimization requires immediate replica synchronization")
             return
         if required is not None and self.is_compiled and not self._replica_sync_prepared:
             raise RuntimeError("Call set_requires_replica_sync before compiling the graph")
@@ -746,6 +755,12 @@ class GraphCompiler:
         normalize_by_tokens is enabled. Counts are summed and clamped to one.
         last_grad_norm holds the global pre-clip norm when clipping is enabled.
         """
+        if self.pass_config.pp_enabled:
+            raise RuntimeError("Use train_step_micro_batches for joint pipeline optimization")
+        return self._run_optimizer_graph(inputs, gradient_divisor, local_token_count, validate_inputs=True)
+
+    def _run_optimizer_graph(self, inputs, gradient_divisor, local_token_count, *, validate_inputs):
+        """Execute the optimizer once after all gradients for this step are ready."""
         if self._optimizer_pass is None:
             raise RuntimeError("train_step requires an optimizer at construction")
         if self._post_compile_error is not None:
@@ -773,7 +788,8 @@ class GraphCompiler:
         if self._joint_graph is None:
             self.compile(**inputs)
         loss, outputs, metrics = run_traced_graph(
-            self._joint_graph, self.model, inputs, optimizer_inputs=[value, *self._optimizer_pass.inputs()],
+            self._joint_graph, self.model, inputs, validate_inputs=validate_inputs,
+            optimizer_inputs=[value, *self._optimizer_pass.inputs()],
         )
         self.last_gradient_divisor, self.last_grad_norm, *updates = outputs
         self._optimizer_pass.commit(updates)
@@ -863,6 +879,31 @@ class GraphCompiler:
             named metrics reduced by the installed schedule (empty
             ``per_microbatch_metrics`` when the schedule publishes none).
         """
+        if self._optimizer_pass is not None:
+            raise RuntimeError("Use train_step_micro_batches for joint pipeline optimization")
+        run_inputs = self._prepare_pipeline_inputs(micro_batches)
+        loss, grads, loss_dict = self._run_graph(validate_inputs=False, **run_inputs)
+        self._accumulate_grads(grads)
+        return loss, loss_dict, self._published_microbatch_metrics(loss_dict)
+
+    def train_step_micro_batches(
+        self, micro_batches: Sequence[dict], *, gradient_divisor: float | torch.Tensor | None = None,
+        local_token_count: int | torch.Tensor | Callable[[], torch.Tensor] | None = None,
+    ) -> Tuple[Any, Dict[str, Any], List[Dict[str, Any]]]:
+        """Run a full PP schedule and one update on the stage-local optimizer.
+
+        Pass the local token total over all microbatches. A callable can resolve
+        the leading loss family after the lazy trace has established loss names.
+        """
+        if self._optimizer_pass is None:
+            raise RuntimeError("train_step_micro_batches requires an optimizer at construction")
+        run_inputs = self._prepare_pipeline_inputs(micro_batches)
+        count = local_token_count() if callable(local_token_count) else local_token_count
+        loss, metrics = self._run_optimizer_graph(run_inputs, gradient_divisor, count, validate_inputs=False)
+        return loss, metrics, self._published_microbatch_metrics(metrics)
+
+    def _prepare_pipeline_inputs(self, micro_batches: Sequence[dict]) -> dict:
+        """Validate the entire step before starting any pipeline communication."""
         if not micro_batches:
             raise ValueError("forward_backward_micro_batches needs at least one micro-batch")
         if not self.pass_config.pp_enabled:
@@ -918,9 +959,7 @@ class GraphCompiler:
                 except ValueError as exc:
                     raise ValueError(f"Invalid graph PP micro-batch {index}: {exc}") from exc
 
-        loss, grads, loss_dict = self._run_graph(validate_inputs=False, **run_inputs)
-        self._accumulate_grads(grads)
-        return loss, loss_dict, self._published_microbatch_metrics(loss_dict)
+        return run_inputs
 
     def _validate_compiled_schedule(self, num_microbatches: int) -> None:
         """Require a whole-step-compatible PP schedule on the compiled graph.
@@ -2131,7 +2170,7 @@ class GraphCompiler:
 
     def _should_defer_replica_all_reduce(self) -> bool:
         """Prepare replica writeback before the optimizer step sizes are known."""
-        if self.pass_config.pp_enabled:
+        if self.pass_config.pp_enabled or self._optimizer_pass is not None:
             return False
         if self._requires_replica_sync is not None:
             return True
