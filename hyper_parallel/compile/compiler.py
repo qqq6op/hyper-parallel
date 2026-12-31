@@ -564,15 +564,12 @@ class GraphCompiler:
         self._layout_signature = None
 
         self._mixed_precision = self._build_mixed_precision()
-        if self._optimizer_pass is not None:
-            config = self.pass_config
-            if config.inductor_mode != "off" or config.aclgraph_mode != "off":
-                raise ValueError("Joint optimization requires plain FX")
         joint_graph = trace_model_graph(
             self.model, self.train_fn, inputs, **self._trace_kwargs()
         )
 
         pipeline = PassPipeline.from_config(self.pass_config)
+        backend = pipeline.detach_backend() if self._optimizer_pass is not None else None
 
         pass_kwargs = self._build_pass_kwargs()
         # Backend compilation and capture passes use fake inputs to refresh
@@ -592,7 +589,10 @@ class GraphCompiler:
         self._joint_graph = joint_graph
         hooks, self._post_compile_hooks = self._post_compile_hooks, []
         if self._optimizer_pass is not None:
-            hooks.insert(0, self._append_optimizer)
+            # Restore hooks need final shard ownership. Trace only after they have
+            # restored the optimizer groups, including options captured as constants.
+            hooks.insert(0, self._bind_optimizer)
+            hooks.append(lambda: self._append_optimizer(backend, pass_kwargs))
         self._run_post_compile_hooks([self._init_replica_gradients, *hooks])
 
     def _token_reduction_groups(self) -> tuple[str, ...]:
@@ -607,19 +607,29 @@ class GraphCompiler:
         axes = {"fsdp": ("fsdp",), "ddp": ("dp_replicate",), "hsdp": ("fsdp", "dp_replicate")}
         return tuple(self._registered_group_name(axis) for axis in axes[mode])
 
-    def _append_optimizer(self) -> None:
+    def _bind_optimizer(self) -> None:
         """Bind master weights only after FSDP has finalized the local parameter shards."""
         if self.pass_config.pp_enabled:
             # Partitioning removes foreign layers. Prune before creating any state or master views.
             self.prune_optimizer_parameters(self._optimizer_pass.optimizer)
         if self._optimizer_pass.needs_layouts:
             self._optimizer_pass.bind_layouts(self.optimizer_parameter_layouts)
+
+    def _append_optimizer(self, backend: PassPipeline, pass_kwargs: dict) -> None:
+        """Trace updates against the final optimizer groups and checkpoint state."""
         config = self.pass_config
         self._optimizer_pass.apply(
             self._joint_graph, self.model, self.parameter_layouts if config.max_grad_norm else None,
             config.max_grad_norm, self._token_reduction_groups() if self._normalize_by_tokens else None,
             self._mixed_precision,
         )
+        if backend.passes:
+            joint = self._joint_graph
+            # PP compiles the stage graphs, each with its own signature.
+            if not PpPass.is_active(config):
+                self._optimizer_pass.prepare_backend_inputs(joint, self._normalize_by_tokens)
+                pass_kwargs["example_inputs"] = joint.example_inputs
+            joint.graph_module = backend.run(joint.graph_module, **pass_kwargs)
 
     def _run_post_compile_hooks(self, hooks: List[Callable[[], None]]) -> None:
         """Keep a failed initialization from exposing a partially restored graph."""

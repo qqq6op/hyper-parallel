@@ -93,3 +93,11 @@ def test_dvm_graph_precision(dtype):
         case_name=f"test_dvm_graph_precision[{dtype}]",
         num_proc=1,
     )
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="onecard", essential_mark="essential")
+@pytest.mark.skipif(not _supports_dvm_graph(), reason="requires regional Inductor and the DVM backend")
+def test_dvm_joint_optimizer() -> None:
+    """Run three in-graph AdamW updates with DVM enabled."""
+    worker = str(Path(__file__).with_name("_test_dvm_graph.py"))
+    torchrun_case(file_name=worker, case_name="test_dvm_joint_optimizer", num_proc=1)

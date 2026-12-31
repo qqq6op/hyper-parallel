@@ -33,6 +33,8 @@ from pathlib import Path
 import os
 import tempfile
 
+import pytest
+
 from tests.common.distributed_launcher import torchrun_case
 from tests.common.mark_utils import arg_mark
 
@@ -78,3 +80,13 @@ def test_pp1_graph_numeric_parity() -> None:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="allcards", essential_mark="unessential")
+def test_joint_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Save a joint HSDP checkpoint and replay the remaining steps in fresh workers."""
+    monkeypatch.setenv("HP_CHECKPOINT_DIR", str(tmp_path))
+    torchrun_case(file_name=_WORKER, case_name="test_joint_checkpoint", num_proc=4)
+    assert (tmp_path / "global_step_1").is_dir()
+    torchrun_case(file_name=_WORKER, case_name="test_joint_checkpoint", num_proc=4)

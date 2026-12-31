@@ -565,10 +565,42 @@ compile:
 Keep your existing Trainer optimizer configuration. The supported builders
 are `AdamW`, `Muon` (with AdamW fallback) and `Sinkhorn` (with Muon and AdamW).
 
-Use plain FX with immediate gradient synchronization. Inductor, DVM, ACLGraph,
-optimizer state swapping and integration monitoring are incompatible with
-this option. Without pipeline parallelism, use one microbatch per step.
+Use immediate gradient synchronization. The joint graph supports plain FX,
+Inductor (`regional` or `full`), DVM (`compile.dvm: true`) and ACLGraph
+(`compile.aclgraph_mode: static` or `dynamic`). Select one backend at a time.
+The backend sees the graph after optimizer binding and checkpoint restore.
+Eligible operations, including gradient normalization and clipping, can be
+compiled or captured. The parameter update and replica synchronization stay
+in the same FX graph and run eagerly so each step reads the current learning
+rate and writes directly to live parameters and optimizer state. PP compiles
+the individual stage graphs and keeps the schedule and updates in FX.
+
+For HSDP with DVM, use `fsdp_config.reshard_after_forward: false` if compiled
+regions read released all-gather storage. ACLGraph retains its existing
+restriction against PP. Optimizer state swapping and integration monitoring
+are incompatible with in-graph updates. Without PP, use one microbatch per step.
 With PP, each stage updates its parameters once after the complete schedule.
+
+**Saving and resuming joint training**
+
+Use the standard Trainer checkpoint settings. For example, save a distributed
+checkpoint every 100 optimizer steps with the following configuration.
+
+```yaml
+checkpoint:
+  checkpoint_dir: ./checkpoints
+  save_ckpt: true
+  save_steps: 100
+  save_optimizer: true
+  save_train_state: true
+```
+
+To resume, set `checkpoint.restore_from` to `LATEST` or a specific directory
+such as `./checkpoints/global_step_100`. Keep `restore_optimizer` and
+`restore_train_state` enabled. The Trainer restores model weights and training
+progress before the first batch. Optimizers with deferred parameter binding
+load their states after the graph determines shard ownership and before it
+traces the update. The FX graph is rebuilt on restart.
 
 **Standalone GraphCompiler**
 

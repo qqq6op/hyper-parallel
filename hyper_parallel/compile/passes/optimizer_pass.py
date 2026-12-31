@@ -298,7 +298,12 @@ class OptimizerPass:
                 if param in gradients:
                     compute, reduce = precision.parameter_dtypes[name]
                     grad_dtypes[param] = reduce or compute or param.dtype
+        # Unsunk FSDP gathers can sit between parameter placeholders. Keep the
+        # full model/user signature ahead of every lifted optimizer argument.
         first_op = next(node for node in graph.nodes if node.op != "placeholder")
+        for placeholder in placeholders:
+            if placeholder > first_op:
+                first_op.prepend(placeholder)
         # An empty tuple still normalizes locally on a single rank.
         divisor = None
         if token_groups is not None:
@@ -320,11 +325,17 @@ class OptimizerPass:
                     graph, gradients, layouts, max_grad_norm, next(model.parameters()).device, grad_dtypes,
                     schedule.pp_group if schedule is not None else None,
                 )
+            last_compute = output.prev
             if self.needs_layouts:
                 self._bind_updates(graph, parameters, gradients, grad_dtypes, first_op)
             results = self.append(module, parameters, gradients)
             if self.needs_layouts:
                 self._write_back(graph, parameters)
+        # Keep dynamic host scalars and aliasing parameter/state writes in one FX region.
+        node = last_compute.next
+        while node is not output:
+            node.meta["optimizer_update"] = True
+            node = node.next
         output.args = ((loss, divisor, norm, *results, *values[count:]),)
         graph.lint()
         module.recompile()
@@ -346,6 +357,23 @@ class OptimizerPass:
                 raise ValueError("Optimizer trace outputs do not match the runtime bindings")
             results.extend(outputs)
         return results
+
+    def prepare_backend_inputs(self, joint_graph: JointGraph, normalize_by_tokens: bool) -> None:
+        """Describe lifted optimizer inputs in the forward trace's fake tensor mode."""
+        examples = joint_graph.example_inputs
+        sample = next(value for value in examples if isinstance(value, torch.Tensor))
+        mode = sample.fake_mode
+        placeholders = list(joint_graph.graph_module.graph.find_nodes(op="placeholder"))[len(examples):]
+        extra = [
+            mode.from_tensor(value.detach(), static_shapes=True) if isinstance(value, torch.Tensor) else value
+            for value in self.inputs()
+        ]
+        if normalize_by_tokens:
+            with mode:
+                extra.insert(0, torch.empty((), device=sample.device, dtype=torch.int64))
+        for node, value in zip(placeholders, extra, strict=True):
+            node.meta["val"] = value
+        joint_graph.example_inputs = (*examples, *extra)
 
     def inputs(self) -> list:
         """Bind current optimizer state after checkpoint restoration."""

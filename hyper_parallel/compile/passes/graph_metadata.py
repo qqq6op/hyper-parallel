@@ -118,7 +118,8 @@ def is_host_node(node: fx.Node) -> bool:
     # The scalar-read ATen symbol marks a host synchronization boundary in traced graphs.
     overload = _native_overload(node.target)
     return (
-        node.op in ("call_module", "call_method")
+        node.meta.get("optimizer_update", False)
+        or node.op in ("call_module", "call_method")
         or _is_routed_expert_node(node)
         or node.meta.get("custom", {}).get("vocab_parallel", False)
         or _requires_eager_callable(node, overload)

@@ -135,6 +135,13 @@ class PassPipeline:
 
         return self
 
+    def detach_backend(self) -> "PassPipeline":
+        """Defer terminal lowering until the joint optimizer has been traced."""
+        backend = PassPipeline(self.config)
+        if self.passes and isinstance(self.passes[-1], (InductorPass, ACLGraphPass)):
+            backend.passes.append(self.passes.pop())
+        return backend
+
     def run(
         self,
         graph_module: "fx.GraphModule",

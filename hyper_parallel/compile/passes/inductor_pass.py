@@ -345,6 +345,8 @@ def _node_is_side_effectful(node: fx.Node) -> bool:
     stream and an event registry outside the compiled region, and rewriting
     them as fused kernels would break the host/device synchronization.
     """
+    if node.meta.get("optimizer_update"):
+        return True
     if node.op != "call_function":
         return False
     if node.target in _side_effectful_functions:

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 import os
+from pathlib import Path
 from typing import Any, Dict, List
 
 import torch
@@ -167,6 +168,62 @@ def test_capture_and_compare() -> None:
         raise AssertionError(
             f"expected {_STEPS} recorded losses, got {probe.losses}"
         )
+
+
+class _ResumeProbe(Callback):
+    """Compare each resumed update with the uninterrupted run on the same rank."""
+
+    def __init__(self, trainer, directory: Path, resume: bool) -> None:
+        super().__init__(trainer)
+        self.directory = directory
+        self.resume = resume
+        self.steps = []
+
+    def on_step_end(self, state: TrainerState, loss: float, grad_norm: float, **kwargs: Any) -> None:
+        """Check model shards, AdamW moments, counters and scheduled learning rates."""
+        self.steps.append(state.global_step)
+        if state.global_step == 1:
+            return
+        path = self.directory / f"reference_{dist.get_rank()}_{state.global_step}.pt"
+        result = (_local_state(self.trainer.model), loss, grad_norm)
+        groups = []
+        for leaf in self.trainer.optimizer.chained_optimizers:
+            for group in leaf.param_groups:
+                slots = [{k: v.detach().cpu() for k, v in leaf.state[p].items()} for p in group["params"]]
+                groups.append((group["step"], group["lr"], group["eps"], slots))
+        if self.resume:
+            reference = torch.load(path, map_location="cpu", weights_only=True)
+            torch.testing.assert_close((result, groups), reference, atol=0, rtol=0)
+        else:
+            torch.save((result, groups), path)
+
+
+def test_joint_checkpoint() -> None:
+    """Restart HSDP from step one with fresh processes and a different initial AdamW epsilon."""
+    directory = Path(os.environ["HP_CHECKPOINT_DIR"])
+    checkpoint = directory / "global_step_1"
+    resume = checkpoint.is_dir()
+    config = _build_trainer_config(dp_shard_size=2, steps=_STEPS)
+    config.training.enable_full_determinism = True
+    config.training.max_grad_norm = 0.1
+    config.compile.optimizer_in_graph = True
+    config.lr_scheduler = config.lr_scheduler.replace(lr_decay_style="linear")
+    config.checkpoint.checkpoint_dir = str(directory)
+    config.checkpoint.save_ckpt = not resume
+    config.checkpoint.save_steps = 1
+    config.checkpoint.save_epochs = 0
+    if resume:
+        config.checkpoint.restore_from = str(checkpoint)
+    trainer = TextTrainer(config)
+    if resume:
+        # A constant captured before restoring the parameter groups would invalidate the trace.
+        for group in trainer.base.optimizer.param_groups:
+            group["eps"] = 0.02
+    probe = _ResumeProbe(trainer.base, directory, resume)
+    trainer.base._callbacks.append(probe)  # pylint: disable=protected-access
+    trainer.train()
+    assert checkpoint.is_dir()
+    assert probe.steps == ([2, 3] if resume else [1, 2, 3])
 
 
 if __name__ == "__main__":

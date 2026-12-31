@@ -787,7 +787,7 @@ class ACLGraphPass(GraphPass):
         # Tracing and physical FSDP layout contracts live outside ``meta``.
         # Gradient clipping and checkpoint restore both need the physical layout.
         for name in ("state_fqns", "state_is_param", "num_state_inputs", "user_inputs_spec", "loss_dict_keys",
-                     "fsdp_sharded_param_names", "fsdp_padded_params"):
+                     "fsdp_sharded_param_names", "fsdp_padded_params", "parameter_layouts"):
             if hasattr(graph_module, name):
                 setattr(result, name, getattr(graph_module, name))
         return result

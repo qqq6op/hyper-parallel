@@ -44,6 +44,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.compile import GraphCompiler, PassConfig
+from hyper_parallel.core.optimizer import AdamW
 from tests.torch.utils import get_device_type
 
 _BATCH = 8
@@ -109,7 +110,7 @@ def _assert_close(
 
 
 def _make_compiler(
-    model: nn.Module, device: torch.device, *, use_dvm: bool
+    model: nn.Module, device: torch.device, *, use_dvm: bool, optimizer: Optional[AdamW] = None
 ) -> GraphCompiler:
     """Build a single-card joint-graph compiler for the target model."""
     pass_config = PassConfig(
@@ -122,6 +123,7 @@ def _make_compiler(
         model,
         _train_fn,
         pass_config=pass_config,
+        optimizer=optimizer,
         device=device,
     )
 
@@ -219,6 +221,35 @@ def _compare_parameters(
             dtype,
             f"step {step} {name} dvm-vs-eager param",
         )
+
+
+def test_dvm_joint_optimizer() -> None:
+    """Check dynamic AdamW inputs and live moments against eager updates."""
+    torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    device = torch.device("npu")
+    model = _ElementwiseModel(_DIM).to(device)
+    reference = _ElementwiseModel(_DIM).to(device)
+    reference.load_state_dict(model.state_dict())
+    optimizer = AdamW(model.parameters(), lr=_LR)
+    eager = AdamW(reference.parameters(), lr=_LR)
+    compiler = _make_compiler(model, device, use_dvm=True, optimizer=optimizer)
+    try:
+        for step in range(_STEPS):
+            inputs, targets = _make_batch(step, device, torch.float32)
+            optimizer.param_groups[0]["lr"] = eager.param_groups[0]["lr"] = _LR / (step + 1)
+            expected = _train_fn(reference, inputs, targets)
+            expected.backward()
+            eager.step()
+            eager.zero_grad()
+            loss, _ = compiler.train_step(inputs=inputs, targets=targets)
+            torch.testing.assert_close(loss, expected.detach(), **_tolerances(torch.float32))
+            assert optimizer.param_groups[0]["step"] == step + 1
+            for param, ref in zip(model.parameters(), reference.parameters(), strict=True):
+                torch.testing.assert_close(param, ref, **_tolerances(torch.float32))
+                torch.testing.assert_close(optimizer.state[param], eager.state[ref], **_tolerances(torch.float32))
+        _assert_dvm_backend(compiler)
+    finally:
+        compiler.close()
 
 
 def _run_case(dtype: torch.dtype) -> None:

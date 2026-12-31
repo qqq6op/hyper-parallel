@@ -271,11 +271,12 @@ def test_joint_fsdp_adamw() -> None:
     try:
         for mode in ("fp32", "bf16_compute", "fp32_main", "fp16_main", "bf16_storage"):
             _check_joint_adamw(rank, mode)
+        _check_joint_adamw(rank, "fp32", aclgraph_mode="static")
     finally:
         dist.destroy_process_group()
 
 
-def _check_joint_adamw(rank: int, mode: str) -> None:
+def _check_joint_adamw(rank: int, mode: str, aclgraph_mode: str = "off") -> None:
     """Check storage, gradient and optimizer state precision against graph + eager updates."""
     device = torch.device(f"npu:{rank}")
     torch.manual_seed(2026)
@@ -311,7 +312,7 @@ def _check_joint_adamw(rank: int, mode: str) -> None:
         joint_chain.defer_parameter_binding()
         joint_optimizer = Float16OptimizerWithFloat16Params(joint_chain, model)
     compiler = GraphCompiler(
-        model, _joint_loss, PassConfig(max_grad_norm=0.1), device=device,
+        model, _joint_loss, PassConfig(max_grad_norm=0.1, aclgraph_mode=aclgraph_mode), device=device,
         optimizer=joint_optimizer, trainer_config=config,
     )
     update_dtype = torch.bfloat16 if mode == "bf16_storage" else torch.float32
@@ -356,6 +357,12 @@ def _check_joint_adamw(rank: int, mode: str) -> None:
                     continue
                 for key in ("exp_avg", "exp_avg_sq"):
                     torch.testing.assert_close(optimizer.state[param][key], eager.state[ref][key], rtol=0, atol=0)
+    if aclgraph_mode != "off":
+        wrappers = compiler.joint_graph.graph_module._aclgraph_wrappers  # pylint: disable=protected-access
+        assert any(wrapper.graph is not None for wrapper in wrappers)
+        compiler.close()
+        baseline.close()
+        return
     nodes = compiler.joint_graph.graph_module.graph.nodes
     assert sum(node.target == torch.ops.aten._fused_adamw_.default for node in nodes) == 2
     assert any("reduce_scatter" in str(node.target) for node in nodes)
